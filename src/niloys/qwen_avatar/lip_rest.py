@@ -13,6 +13,20 @@ d is the way the face itself moves when the lips close (jaw and cheeks follow), 
 CLOSES: a pose with closed lips is returned unchanged. The correction is faded in when silence starts and out before speech is
 heard; while the avatar speaks its weight is 0 and the motion is bit-identical to the model's.
 
+A resting face for every emotion (2026-12-28). Shut lips alone are not a relaxed mouth. The clips of the pack are all speech, so in silence the
+model stays in the middle of a word: the jaw of surprise is dropped, the lips of happy are drawn back over the teeth. Closing only the
+lips from there pinched or pressed them. `rest` therefore holds one motion per emotion that IS this emotion with a quiet mouth: neutral, sad,
+angry and disgust with their own brows and eyes, happy as a closed smile with raised cheeks, surprise with raised brows and a loose jaw.
+Neutral, sad, angry and disgust were solved on rendered frames (478 landmarks: lips in contact, jaw, mouth width and corners at given places,
+skull, eyes and nose where the neutral face has them). Happy and surprise are each the mean of five frames of live speech in which the lips
+are closed anyway, loosely and with their full height: a solved mouth was pinched, or had lost the smile. In silence the motion is led to the
+resting face of the emotion that is shown:
+
+    out = m + c * (sum over the emotions: share * rest - m)             c 0 while speaking .. 1 in silence
+
+A change of emotion in silence moves on the straight line between two resting faces; the lips are shut on all of it. The original adapter
+(label "none") has no such face and gets close(m).
+
     python -m qwen_avatar.lip_rest --motions m.npy --gaps gap.npy --emotions e.npy --out lip_rest.json      (re-fit for a new avatar)
 """
 from __future__ import annotations
@@ -26,7 +40,7 @@ import torch
 
 FILE = Path(__file__).with_name("lip_rest.json")
 TARGET = -0.02            # read-out value of firmly closed lips (its residual is 0.015; at 0.0 happy still showed a thin gap)
-CLOSE_FRAMES = 6          # 240 ms from open to closed
+CLOSE_FRAMES = 8          # 320 ms from open to closed
 OPEN_FRAMES = 4           # = the 2 look-ahead steps: the lips are free again when the first word is heard
 
 
@@ -49,6 +63,7 @@ class LipRest:
         # the motion shown now belongs to the audio `lookahead` steps ago: start once two silent steps are SHOWN, so a stop
         # consonant or a breath inside a sentence never triggers it
         self.start_quiet, self.c = lookahead + 2, 0.0
+        self.rest = torch.tensor(spec["rest"]["motion"], dtype=torch.float32, device=device) if spec.get("rest") else None      # [6,32], emotion ids 0..5
 
     @classmethod
     def load(cls, path=FILE, device="cpu", lookahead: int = 2):
@@ -65,8 +80,9 @@ class LipRest:
     def gap(self, m: torch.Tensor) -> torch.Tensor:
         return m.float() @ self.w + self.b
 
-    def apply(self, motion: torch.Tensor, quiet_steps: int) -> torch.Tensor:
-        """motion [n,32] raw (consecutive 25 fps frames), quiet_steps = silent audio steps in a row up to now."""
+    def apply(self, motion: torch.Tensor, quiet_steps: int, shares=None) -> torch.Tensor:
+        """motion [n,32] raw (consecutive 25 fps frames), quiet_steps = silent audio steps in a row up to now, shares [n,>=6] = weights of
+        the emotions in the shown face, in the order of their ids (what is missing to 1 is the original adapter; None = all of it)."""
         up = quiet_steps >= self.start_quiet
         if not up and self.c <= 0.0:
             return motion
@@ -74,8 +90,14 @@ class LipRest:
         for _ in range(motion.shape[0]):
             self.c = min(1.0, self.c + 1.0 / CLOSE_FRAMES) if up else max(0.0, self.c - 1.0 / OPEN_FRAMES)
             c.append(self.c * self.c * (3.0 - 2.0 * self.c))
-        k = torch.tensor(c, dtype=torch.float32, device=motion.device) * (self.gap(motion) - self.target).clamp_min(0.0)
-        return motion - (k[:, None] * self.d).to(motion.dtype)
+        c = torch.tensor(c, dtype=torch.float32, device=motion.device)[:, None]
+        m = motion.float()
+        out = m - c * (self.gap(m) - self.target).clamp_min(0.0)[:, None] * self.d
+        if self.rest is not None and shares is not None:
+            w = shares[:, :len(self.rest)].to(m).clamp(0.0, 1.0)
+            known = w.sum(1, keepdim=True).clamp(max=1.0)
+            out = (1.0 - known) * out + known * ((1.0 - c) * m) + c * (w @ self.rest)
+        return out.to(motion.dtype)
 
 
 def main(argv=None):
@@ -85,7 +107,7 @@ def main(argv=None):
     ap.add_argument("--emotions", required=True, help="[N] emotion ids")
     ap.add_argument("--out", default=str(FILE))
     a = ap.parse_args(argv)
-    s = fit(np.load(a.motions), np.load(a.gaps), np.load(a.emotions))
+    s = fit(np.load(a.motions), np.load(a.gaps), np.load(a.emotions))                 # no `rest`: every emotion gets close(m)
     Path(a.out).write_text(json.dumps(s, indent=1), encoding="utf-8")
     print(f"[lip_rest] fitted on {s['frames']} frames -> {a.out}")
 

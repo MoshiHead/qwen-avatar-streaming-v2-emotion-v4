@@ -33,6 +33,8 @@ NEED_C += ["scripts/env.sh", "scripts/setup_env.sh", "scripts/prepare_student.sh
           "src/niloys/qwen_avatar/renderer_gate.py", "src/niloys/qwen_avatar/renderer_regions.py",
           "src/niloys/qwen_avatar/renderer_videos.py",
           "src/niloys/qwen_avatar/identity_lock.py", "src/niloys/qwen_avatar/identity_check.py",
+          "src/niloys/qwen_avatar/own_head.json", "src/niloys/qwen_avatar/own_mouth.pt", "src/niloys/qwen_avatar/head_outline.py",
+          "src/niloys/student/mouth.py",
           "src/niloys/qwen_avatar/pack_defaults.py",
           "src/niloys/qwen_avatar/service.py", "src/niloys/qwen_avatar/check_service.py",
           "src/niloys/qwen_avatar/engine.py", "src/niloys/student/model.py", "src/niloys/student/renderer.py",

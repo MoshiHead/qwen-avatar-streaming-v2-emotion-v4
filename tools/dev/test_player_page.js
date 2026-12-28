@@ -10,8 +10,8 @@ for (const [file, fn] of [['avatar_page.html', 'drawLoop'], ['page.html', 'avDra
     const shown = [], N = 250, dec = [], av = { frames: [] }; let now = 0, closed = 0, seed = 1;
     const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647, pac = { get currentTime() { return now; } };
     const draw = b => { if (b.shut) bad = 1; shown.push(b.id); };
-    const run = new Function('pac', 'av', 'outLatency', 'drawBitmap', 'vctx', 'vid', 'requestAnimationFrame', src + '\nreturn ' + fn)(
-      pac, av, () => 0, draw, { drawImage: draw }, { style: {} }, () => { });
+    const run = new Function('pac', 'av', 'outLatency', 'drawBitmap', 'paint', 'vid', 'requestAnimationFrame', src + '\nreturn ' + fn)(
+      pac, av, () => 0, draw, draw, { style: {} }, () => { });
     for (let k = 0; k < N; k++) { const a = Math.floor(k / 2) * .08; dec.push({ a, t: a + buffer + (k % 2) * .04, ready: a + .005 + rnd() * slow, id: k }); }
     for (now = 0; now < N * .04 + .3; now += 1 / 60) {
       for (const d of dec) {
@@ -23,5 +23,13 @@ for (const [file, fn] of [['avatar_page.html', 'drawLoop'], ['page.html', 'avDra
     const ok = shown.length >= N - 2 && shown.every((x, q) => !q || x > shown[q - 1]) && !av.frames.length && closed === N;
     console.log((ok ? 'PASS ' : 'FAIL ') + `${file}, ${name}: ${shown.length} of ${N} frames shown in order, all pictures freed`); if (!ok) bad = 1;
   }
+  // 2026-12-28: the frames are 1024 px, or 512 px on a slow connection. The canvas takes the size of the frame: no frame is scaled twice
+  const p = h.indexOf('function paint(b){'), code = h.slice(p, h.indexOf('\n', h.indexOf('drawImage(b', p))), sizes = [], at = [];
+  const vid = { w: 0, height: 0, get width() { return this.w; }, set width(v) { this.w = v; sizes.push(v); } };
+  const vctx = { drawImage: (b, x, y, w, k) => at.push([w, k, vid.width, vid.height].join()) };
+  const paint = new Function('vid', 'vctx', code + '\nreturn paint')(vid, vctx);
+  for (const s of [512, 512, 1024, 1024, 1024, 512]) paint({ width: s, height: s });
+  const good = sizes.join() === '512,1024,512' && at.join(';') === [512, 512, 1024, 1024, 1024, 512].map(s => [s, s, s, s].join()).join(';');
+  console.log((good ? 'PASS ' : 'FAIL ') + `${file}: the canvas follows the size of the frames and is only changed when that changes [${sizes}]`); if (!good) bad = 1;
 }
 console.log(bad ? 'FAILED' : 'ALL PLAYER CHECKS PASSED'); process.exit(bad);

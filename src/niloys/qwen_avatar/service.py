@@ -28,6 +28,10 @@ Automatic emotion (optional, --emotion_predictor; notebooks/07 + 08, qwen_avatar
     before its TTS; a text classifier predicts the tone of Aiden's reply so far, and the producer
     switches the emotion exactly when that clause's audio enters the student. POST /emotion
     {"auto": false|true} turns it off/on; a manual emotion pauses it until {"auto": true}.
+Frame size (--frame_size)
+    A renderer with 1024 px textures sends 1024 px frames (about 12 Mbit/s; 512 px: 5 Mbit/s). If the connection can not carry them, the
+    service goes on with 512 px frames until the next browser session. It learns this from its own backlog or from the browser, whose
+    sound runs dry ({"type":"slow_link"}). If this machine needs too long to draw them, it stays at 512 px until it is started again.
 Idle
     Silence is a normal input (the student was trained on PersonaPlex's silences), so the
     face keeps its idle motion. Nothing is rendered while no browser is watching
@@ -63,7 +67,10 @@ except ImportError:                                    # pragma: no cover
 
 
 class JpegEncoder:
-    def __init__(self, quality: int):
+    """quality 0 = by the size of the frame: 90 for 512 px, 85 for 1024 px (a detail has twice the pixels there, and the browser no longer
+    enlarges the picture). 24 and about 60 KB per frame = 5 and 12 Mbit/s."""
+
+    def __init__(self, quality: int = 0):
         self.q = int(quality)
         try:
             import cv2
@@ -72,16 +79,17 @@ class JpegEncoder:
             self.cv2 = None
 
     def __call__(self, rgb: np.ndarray) -> bytes:
+        q = self.q or (85 if rgb.shape[0] > 768 else 90)
         if self.cv2 is not None:
             ok, enc = self.cv2.imencode(".jpg", self.cv2.cvtColor(rgb, self.cv2.COLOR_RGB2BGR),
-                                        [int(self.cv2.IMWRITE_JPEG_QUALITY), self.q])
+                                        [int(self.cv2.IMWRITE_JPEG_QUALITY), q])
             if not ok:
                 raise RuntimeError("JPEG encode failed")
             return enc.tobytes()
         import io
         from PIL import Image
         b = io.BytesIO()
-        Image.fromarray(rgb).save(b, format="JPEG", quality=self.q)
+        Image.fromarray(rgb).save(b, format="JPEG", quality=q)
         return b.getvalue()
 
 
@@ -109,13 +117,16 @@ class AvatarService:
                                        emotion_clamp=getattr(args, "emotion_clamp", None),
                                        idle_hold_s=getattr(args, "idle_hold_s", 1.0),
                                        close_lips=bool(getattr(args, "close_lips", 1)),
-                                       warm_emotions=bool(getattr(args, "warm_emotions", 1)))
+                                       warm_emotions=bool(getattr(args, "warm_emotions", 1)),
+                                       frame_size=int(getattr(args, "frame_size", 0) or 0))
         self.eng = engine
         self.L = int(engine.L)
         self.fifo = TL.SegmentFifo(args.max_queue_s)
         self.pacer = TL.Pacer(lead=args.lead_steps)
         self.delay = TL.DelayLine(self.L)
         self.jpeg = JpegEncoder(args.jpeg_quality)
+        self._small = threading.Event()              # the connection is too slow for the large frames
+        self._too_slow, self._large_ms = False, deque(maxlen=50)     # ... or this machine: time per step while it draws them
         self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="jpeg")
         self.loop: asyncio.AbstractEventLoop | None = None
         self.out_q: asyncio.Queue | None = None
@@ -217,6 +228,7 @@ class AvatarService:
             # A new browser session: the Qwen controller's reply epochs restart at 1, so the
             # cancelled-epoch floor of the previous session must not refuse them.
             self.fifo.reset()
+            self._small.clear()                          # perhaps on a better connection
             if self.auto is not None:
                 self.auto.reset()
             self._need_reset.set()
@@ -283,10 +295,46 @@ class AvatarService:
             self._cancels.append(int(epoch))
         self.stats["cancels"] += 1
 
+    SLOW_BACKLOG = 6                                     # steps (0.5 s) that wait to be sent: a healthy connection has 0 or 1
+
+    def slow_link(self, why: str) -> None:
+        """The connection can not carry the large frames: small ones until the next browser session. Not if --frame_size asks for a size."""
+        sizes = getattr(self.eng, "frame_sizes", None) or (512,)
+        if getattr(self.args, "frame_size", 0) or self._small.is_set() or self.eng.frame_size <= sizes[0]:
+            return
+        self._small.set()
+        self.stats["slow_link"] = self.stats.get("slow_link", 0) + 1
+        print(f"[qwen_avatar] slow connection ({why}): {sizes[0]} px frames until the next browser session", flush=True)
+
+    STEP_LIMIT_MS = 64.0                                 # of the 80 ms a step has: with less to spare the stream would stutter
+
+    def _note_step(self, ms: float) -> None:
+        """A step with large frames took `ms`. Too long for real time (median of 4 s) = small ones until the service is started again."""
+        sizes = getattr(self.eng, "frame_sizes", None) or (512,)
+        if getattr(self.args, "frame_size", 0) or self._too_slow or self.eng.frame_size <= sizes[0]:
+            return
+        self._large_ms.append(ms)
+        if len(self._large_ms) == self._large_ms.maxlen and float(np.median(self._large_ms)) > self.STEP_LIMIT_MS:
+            self._too_slow = True
+            self.stats["slow_machine"] = 1
+            print(f"[qwen_avatar] {self.eng.frame_size} px frames take {np.median(self._large_ms):.0f} ms per step of 80 ms on this machine: "
+                  f"{sizes[0]} px frames from now on", flush=True)
+
+    def _apply_frame_size(self) -> None:
+        """In the producer thread, the only one that draws."""
+        sizes = getattr(self.eng, "frame_sizes", None)
+        if not sizes or getattr(self.args, "frame_size", 0):
+            return
+        want = sizes[0] if self._small.is_set() or self._too_slow else sizes[-1]
+        if want != self.eng.frame_size:
+            self.eng.set_frame_size(want)
+
     def _enqueue(self, packets) -> None:
         q = self.out_q
         if q is None:
             return
+        if q.qsize() >= self.SLOW_BACKLOG:
+            self.slow_link("frames wait to be sent")
         while q.qsize() >= self.args.max_out_steps:
             try:
                 q.get_nowait()
@@ -395,6 +443,7 @@ class AvatarService:
         if wait < -self.pacer.period:
             self.stats["late_steps"] += 1
         self._apply_cancels()
+        self._apply_frame_size()
         t0 = time.perf_counter()
         pcm_i16, tags = self.fifo.take_step()
         if self.auto is not None:
@@ -430,6 +479,7 @@ class AvatarService:
             self.stats["speech_steps"] += 1
         self.t_step.append((t1 - t0) * 1000.0)
         self.t_jpeg.append((t2 - t1) * 1000.0)
+        self._note_step((t2 - t0) * 1000.0)
         if self.loop is not None:
             self.loop.call_soon_threadsafe(self._enqueue, packets)
 
@@ -450,6 +500,7 @@ class AvatarService:
                 "fifo_s": round(self.fifo.queued_samples() / TL.SR, 2),
                 "gpu_step_ms_p50": pct(self.t_step, 50), "gpu_step_ms_p95": pct(self.t_step, 95),
                 "jpeg_ms_p50": pct(self.t_jpeg, 50), "resyncs": self.pacer.resyncs,
+                "frame_size": getattr(self.eng, "frame_size", None),
                 "emotion": self.emotion_info(), "emotion_auto": self.auto_info(), **self.stats}
 
     def reporter(self) -> None:
@@ -549,6 +600,8 @@ def build_app(svc: AvatarService):
                     svc.on_text(data)                    # clause text before its audio (auto emotion)
                 elif kind == "emotion":
                     await svc.send_json(ws, {"type": "emotion", **svc.set_emotion(data)})
+                elif kind == "slow_link":
+                    svc.slow_link("the sound runs dry in the browser")
                 elif kind == "health":
                     await svc.send_json(ws, {"type": "health", **svc.health()})
         except WebSocketDisconnect:
@@ -577,7 +630,10 @@ def main():
                     help="1: all emotions run side by side, a switch fades live in ~0.5 s; 0 = one emotion row (new face after 1-2 s)")
     ap.add_argument("--close_lips", type=int, default=1, help="1: the lips close when a sentence ends (lip_rest.py); 0 = off")
     ap.add_argument("--lead_steps", type=int, default=1, help="produce up to N steps ahead of real time")
-    ap.add_argument("--jpeg_quality", type=int, default=85)
+    ap.add_argument("--jpeg_quality", type=int, default=0, help="0 = 90 for 512 px frames, 85 for 1024 px")
+    ap.add_argument("--frame_size", type=int, default=0,
+                    help="side length of the frames: 512 | 1024 (needs a renderer with 1024 px textures); 0 = the largest the renderer can "
+                         "draw, 512 while the connection (or this machine) is too slow for it")
     ap.add_argument("--max_queue_s", type=float, default=120.0)
     ap.add_argument("--max_out_steps", type=int, default=25, help="outgoing backlog cap (steps)")
     ap.add_argument("--report_s", type=float, default=10.0)

@@ -92,7 +92,14 @@ function flushAudio(){
   fb.sources.clear();fb.playhead=0;
 }
 function stopAudio(epoch){stopped=Math.max(stopped,epoch||0);flushAudio();}
-function drawBitmap(b){vctx.drawImage(b,0,0,512,512);if(!hadFrame){hadFrame=true;}}
+/* The connection is too slow for the large frames if the sound runs dry three times in 20 s: ask for small ones, once per connection. */
+const slow={at:[],sent:false};
+function ranDry(){const n=performance.now();slow.at=slow.at.filter(x=>n-x<20000);slow.at.push(n);
+  if(!slow.sent&&slow.at.length>=3){slow.sent=true;send({type:'slow'});}}
+/* A frame may have any size; the canvas follows it, the page scales the canvas. */
+function paint(b){const w=b.width||512,h=b.height||512;if(vid.width!==w||vid.height!==h){vid.width=w;vid.height=h;vctx.imageSmoothingQuality='high';}
+  vctx.drawImage(b,0,0,w,h);}
+function drawBitmap(b){paint(b);if(!hadFrame){hadFrame=true;}}
 function drawJpeg(u8){createImageBitmap(new Blob([u8],{type:'image/jpeg'})).then(b=>{drawBitmap(b);b.close();}).catch(()=>{});}
 
 function onAvatarPacket(buf){
@@ -109,7 +116,7 @@ function onAvatarPacket(buf){
   if(c.state!=='running'){drawJpeg(jpeg);return;}
   const now=c.currentTime;
   let t=av.playhead;
-  if(t<now+0.01)t=now+AV_JITTER;                                   // start, or after an underrun
+  if(t<now+0.01){if(av.playhead>0)ranDry();t=now+AV_JITTER;}        // start, or after an underrun
   else if(!epoch&&t-now>AV_MAX_BUF)return;                          // idle frames: never build latency
   const i16=new Int16Array(pcm.buffer,0,pcm.byteLength>>1), f=new Float32Array(i16.length);
   for(let i=0;i<i16.length;i++)f[i]=i16[i]/32768;

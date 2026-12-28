@@ -9,8 +9,10 @@ VGG weights are not available off the pod), so the numbers mean nothing: this pr
 failure behaviour, not image quality.
 """
 import contextlib
+import copy
 import io
 import json
+import re
 import sys
 import types
 from pathlib import Path
@@ -22,8 +24,10 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "dev"))
 with contextlib.redirect_stdout(io.StringIO()):                     # reuse the synthetic base / pack / data fixture
     import test_renderer_bank_cpu as FX
+import qwen_avatar.identity_lock as IL                               # noqa: E402
 import qwen_avatar.train_emotion_renderer as TR                      # noqa: E402
-from student.renderer import build                                   # noqa: E402
+from student.mouth import Mouth                                      # noqa: E402
+from student.renderer import add_hd, add_mouth, build                # noqa: E402
 
 n_ok = 0
 R, BL = 64, 10
@@ -186,12 +190,36 @@ check("... an interrupted run resumes with the branch", rc == 0 and "at step 40"
 rc, log_f = run(tmp / "o_detail", "final", 60, tmp / "init_same.pt", ["--no_gate_exit", "--check_current"])
 check("--check_current: a renderer of another recipe (map / branch) is STALE", rc == 5, str(rc))
 # ---- 6c. one identity (--identity_base): the teacher is wrapped, the pack says so, and a renderer without it is stale
-_seen = {}
+_seen, BOX = {}, (16, 36, 32, 16)
+_mouth = Mouth(box=BOX, hd=True)
+for _k, _v in dict(center=torch.tensor([32.0, 10.0]), line=torch.tensor(44.0), lips=torch.tensor(0.6), lips2=torch.tensor(0.6)).items():
+    getattr(_mouth, _k).copy_(_v)
+_mouth.cover[:, 5:11, 8:24] = 1
+_mouth.cover2[:, 10:22, 16:48] = 1
 
 
-def stub_identity(teacher, base_ckpt, ref_path, lm, share, device, imtalker_dir=None):
-    _seen.update(base=base_ckpt, share=share, lm=np.shape(lm), rendered=0)
-    w = types.SimpleNamespace(**vars(teacher))
+def stub_mouth(ref_u8, path=None):
+    return copy.deepcopy(_mouth).eval().requires_grad_(False), np.full((2 * R, 2 * R, 3), 128, np.uint8)
+
+
+class StubLock:
+    skin, moves = np.random.default_rng(0).normal(0, 8, (R, R, 3)).astype(np.float32), np.ones((R, R), np.float32)
+
+    def onto(self, D, mouth):
+        N = add_mouth(D, mouth, (torch.arange(R) > 2).float().expand(1, R, R), torch.full((3, R, R), 0.5))
+        N.mouth.requires_grad_(False)
+        return N
+
+    def with_hd(self, D, mouth, photo2):
+        return add_hd(D, mouth, torch.from_numpy(photo2 / 255.0).permute(2, 0, 1), torch.zeros(3, 2 * R, 2 * R))
+
+
+IL.own_mouth = stub_mouth
+
+
+def stub_identity(teacher, base_ckpt, ref_path, lm, shares, device, imtalker_dir=None, spec=None, blink=None):
+    _seen.update(base=base_ckpt, shares=shares, lm=np.shape(lm), rendered=0)
+    w = types.SimpleNamespace(**vars(teacher), spec=spec, lock=StubLock())
     w.render = lambda m, phase=None: (_seen.update(rendered=_seen["rendered"] + len(m)), teacher.render(m, phase) * 0.9)[1]
     return w
 
@@ -202,8 +230,54 @@ rc, log_i = run(tmp / "o_identity", "final", 40, tmp / "init_same.pt", _id)
 check("--identity_base: B2 learns from the identity-locked teacher and runs end to end",
       rc == 0 and "identity lock ON" in log_i and _seen["base"] == "untouched.ckpt" and _seen["lm"] == (68, 2) and _seen["rendered"] > 80, f"{rc} {_seen.get('rendered')}")
 _il = torch.load(tmp / "o_identity" / "renderer_emotion_final.pt", map_location="cpu", weights_only=False)["emotion_renderer"].get("identity_lock")
-check("... the pack is marked and holds the read-out the video gate needs", _il["tool"] == "stage B2" and len(_il["share"]["w"]) == 32, _il["tool"])
+check("... the pack is marked and holds the read-outs the video gate needs", _il["tool"] == "stage B2" and _il["version"] == IL.VERSION
+      and [len(_il["shares"][k]["w"]) for k in ("1", "4")] == [32, 32], _il["tool"])
+_pi = torch.load(tmp / "o_identity" / "renderer_emotion_final.pt", map_location="cpu", weights_only=False)
+_di = build(**_pi["cfg"])
+_di.load_state_dict(_pi["model"])
+_m0 = _mouth.state_dict()                                                     # the file holds the textures in half precision
+check("... mouth and head outline are the photo's own and were not trained", _pi["cfg"]["mouth"] == BOX and _pi["cfg"]["still"]
+      and all(torch.allclose(v, _m0[k], rtol=0, atol=0 if k.startswith("net.") else 5e-4) for k, v in _di.mouth.state_dict().items()) and float(_di.still.min()) == 0)
+IL.own_mouth = lambda *_: None
+rc, _ = run(tmp / "o_nomouth", "final", 20, tmp / "init_same.pt", _id)
+IL.own_mouth = stub_mouth
+check("... without a mouth for this photo the run stops and says how to make one", "own_mouth.pt" in str(rc) and "tools/dev/mouth" in str(rc), str(rc)[:70])
 check("... the log says how long the teacher frames of one step take", "teacher frames of one step take" in log_i)
+# the photo's moving skin (--skin_from): the student gets the branch, learns the lock's flow, and the pack says how to build it
+
+
+def stub_skin(*x, **k):
+    w = stub_identity(*x, **k)
+    w.begin = lambda m, phase=None, flow=False: lambda: (w.render(m, phase), torch.full((len(m), 2, R, R), 1.5)) if flow else w.render(m, phase)
+    return w
+
+
+TR.identity_teacher = stub_skin
+rc, log_s = run(tmp / "o_skin", "final", 40, tmp / "init_same.pt", [*_id, "--skin_from", "16", "--flow_weight", "5"])
+TR.identity_teacher = stub_identity
+_ps = torch.load(tmp / "o_skin" / "renderer_emotion_final.pt", map_location="cpu", weights_only=False)
+_fp = [float(v) for v in re.findall(r"flow_px=([0-9.]+)", log_s)]
+_ds = build(**_ps["cfg"])
+_ds.load_state_dict(_ps["model"])
+check("--skin_from: the moving skin is added, its flow is learnt, the pack rebuilds it", rc == 0 and "moving skin" in log_s and _ps["cfg"]["skin_from"] == 16
+      and float(_ds.skin.abs().max()) > 0.03 and _fp[-1] < 0.8 * _fp[0] and _ps["emotion_renderer"]["identity_lock"]["version"] == TR.LOCK_VERSION, f"{rc} flow error {_fp[:1]} -> {_fp[-1:]} px")
+_gate0 = TR.RG.check_gate
+TR.RG.check_gate = lambda m, base, th=None, **kw: {**_gate0(m, base, th, **kw), "pass": True, "failures": []}
+TR.identity_teacher = stub_skin
+rc, _ = run(tmp / "o_hd", "final", 20, tmp / "init_same.pt", [*_id, "--skin_from", "16"])
+TR.RG.check_gate, TR.identity_teacher = _gate0, stub_identity
+_ph, _pb = (torch.load(tmp / "o_hd" / f, map_location="cpu", weights_only=False) for f in ("renderer_emotion_final.pt", "best_pass.pt"))
+_dh, _db = build(**_ph["cfg"]).eval(), build(**_pb["cfg"]).eval()
+_dh.load_state_dict(_ph["model"])
+_db.load_state_dict(_pb["model"])
+_xh = torch.randn(3, 32, generator=torch.Generator().manual_seed(1))
+with torch.no_grad():
+    _f1, _f0 = _dh(_xh), _db(_xh)
+    _f2 = _dh.set_size(2 * R)(_xh)
+check("a renderer that passed its gate also draws frames of twice the size; the others are the judged ones", rc == 0 and _ph["cfg"]["hd"] and not _pb["cfg"]["hd"]
+      and _f2.shape[-1] == 2 * R and float((_f1 - _f0).abs().max()) < 1e-3, f"{rc} {float((_f1 - _f0).abs().max()):.1e}")
+rc, _ = run(tmp / "o_skin2", "final", 20, tmp / "init_same.pt", [*_new, "--skin_from", "16"])
+check("... it needs the identity lock", "identity_base" in str(rc), str(rc)[:60])
 # the teacher works one batch ahead (CPU flow while the GPU trains): same batches, and an interrupted run skips none
 _ev = []
 

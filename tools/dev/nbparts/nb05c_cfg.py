@@ -21,6 +21,7 @@ B2_TRANS      = 600           # neutral <-> emotion crossfade sequences
 B2_LOSS_MAP      = "balanced_lips"  # fixed loss share per region: eyes 27, upper face 17, lips 18, chin / cheeks 13, sides 20, background 5 %
 B2_DETAIL_WIDTHS = "128,96,64,24"  # extra blocks at 64 / 128 / 256 / 512 px; start = exactly the frames of the renderer it is added to
 B2_DETAIL_LR     = 2e-4            # the blocks are already trained when B2 starts from the V8 renderer (5e-4 is used when they are new)
+B2_SKIN_FROM     = 64              # the photo's own fine skin texture moves with the face (student/renderer.py); a network that redraws pores blurs them
 B2_VGG_FACE      = 1.0             # face texture loss. The old weights (100 texture : 5 pixel) made the pixel and the motion loss
 B2_VGG_ALL       = 0.1             # 0.0002 % of the total, i.e. switched off. Now ~5 % pixel and ~2 % motion.
 B2_LOSS_L1_FACE  = 1500.0
@@ -87,7 +88,15 @@ not, interrupt the run and send the log.**
 **One person (2026-12-27).** The emotion clips do not all show the avatar (the happy clips are another man), and stage A learned those
 faces, so an emotion change looked like a face swap. B2 therefore trains on **identity-locked** teacher frames
 (`qwen_avatar/identity_lock.py`): the untouched IMTalker renderer supplies the person, stage A supplies the expression. The start is the
-newest finished renderer that is not locked yet. Locking runs on the CPU, so B2 steps take longer than before.
+newest finished renderer. Locking needs optical flow on the CPU, so B2 steps take longer than before.
+
+**The photo's own head, skin and mouth (2026-12-28).** The happy and surprise *motion* carried another head too: 9 px higher at the eyes, 5 px at
+the nose, a lower chin. Both are drawn by the untouched renderer, and the lock takes exactly that stretch out of the pictures (`own_head.json`), so
+the full smile stays and the head does not move. On and outside of the head's outline every frame is the photo itself, so no emotion can move
+the head or change its size (`head_outline.py`). The skin texture is the
+photo's own, moved by a small flow field (`flow_px` in the log = its error in pixels; it should fall below 1). Lips and teeth are not drawn by
+the network any more: `student/mouth.py` moves the photo's own lips and one set of teeth (`own_mouth.pt`), so they are as sharp as the photo and
+close completely. The finished renderer can draw frames of 1024 px.
 
 **Gates.** B2 gate (every evaluation; no renderer is written unless one passes) → **video gate** on the rendered
 comparison videos (same audio, same motion): expression transfer / shape per region vs the teacher, teacher visibility,

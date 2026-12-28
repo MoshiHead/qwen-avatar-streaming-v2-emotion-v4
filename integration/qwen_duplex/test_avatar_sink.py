@@ -83,13 +83,15 @@ class SinkTests(unittest.IsolatedAsyncioTestCase):
             await sink.set_viewer(True)
             self.assertTrue(await sink.speak_wav(wav_b64([1, -2, 3]), 7, 2))
             await sink.cancel(7)
-            await until(lambda: relayed and len(svc.text) >= 3)
+            await sink.slow_link()
+            await until(lambda: relayed and len(svc.text) >= 4)
             magic, epoch, seq, rate = struct.unpack_from('<4sIII', svc.binary[0])
             self.assertEqual((magic, epoch, seq, rate), (b'QSPK', 7, 2, 24000))
             self.assertEqual(svc.binary[0][16:], struct.pack('<3h', 1, -2, 3))
             self.assertEqual(svc.text[0], {'type': 'viewer', 'on': False})   # sent on connect
             self.assertEqual(svc.text[1], {'type': 'viewer', 'on': True})
             self.assertEqual(svc.text[2], {'type': 'cancel', 'epoch': 7})
+            self.assertEqual(svc.text[3], {'type': 'slow_link'})
             self.assertEqual(relayed[0][:4], b'ADAV')                        # relayed untouched
             self.assertEqual(struct.unpack_from('<I', relayed[0], 4)[0], 7)
             await sink.close()
@@ -123,6 +125,7 @@ class SinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await sink.speak_wav(wav_b64([1]), 1, 1))
         self.assertFalse(await sink.speak_text(1, 1, 'Hello.'))
         await sink.cancel(1)                     # no-op, no exception
+        await sink.slow_link()
         await sink.close()
 
 
@@ -137,7 +140,10 @@ class ControllerAvatarTests(unittest.IsolatedAsyncioTestCase):
         async def cancel(epoch):
             avatar.calls.append(('cancel', epoch))
 
-        avatar.speak_wav, avatar.cancel = speak_wav, cancel
+        async def slow_link():
+            avatar.calls.append(('slow_link',))
+
+        avatar.speak_wav, avatar.cancel, avatar.slow_link = speak_wav, cancel, slow_link
 
         async def tts(_payload):
             return {'audio_b64': wav_b64([0] * 480), 'dur': 0.02, 'ms': 5, 'rtf': 0.2}
@@ -218,6 +224,13 @@ class ControllerAvatarTests(unittest.IsolatedAsyncioTestCase):
         await c.cancel('new request')
         self.assertIn(('cancel', 5), avatar.calls)
         self.assertEqual(out[0], {'type': 'cancel', 'epoch': 5, 'reason': 'new request'})
+
+    async def test_a_browser_that_runs_dry_gets_smaller_frames(self):
+        c, _, avatar = self.connection(True)
+        await c.message({'type': 'slow'})
+        self.assertEqual(avatar.calls, [('slow_link',)])
+        c.demo.avatar = None                            # browser audio only: nothing to ask for
+        await c.message({'type': 'slow'})
 
 
 if __name__ == '__main__':

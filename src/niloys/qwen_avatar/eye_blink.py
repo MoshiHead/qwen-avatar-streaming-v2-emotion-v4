@@ -1,4 +1,4 @@
-"""Blinks that close the eyes of EVERY emotion, and a lower limit for squinting (renderer distillation + live engine).
+"""Blinks that close the eyes of EVERY emotion, a lower limit for squinting and the wide eyes of surprise (renderer distillation + live engine).
 
 Why (2026-12-26, live recordings of all six emotions). The renderer was taught its blinks with the "delta" composite: the eyelid
 movement of the NEUTRAL face added to the current eyes. Surprise eyes are wider, so the lids stopped half way: in 0 of 12 blinks the
@@ -10,6 +10,10 @@ The avatar's motion latent says how open the eyes are; a linear read-out explain
     openness(m) = w.m + b            neutral ~3.6, surprise ~5.6, angry / disgust ~2.2, closed <= 0.3
     d                                the way the face itself moves when the eyes close; the lip gap read-out (lip_rest) stays the same
     shut(m, s)  = m - s * (openness(m) - target) * d            s = 0 .. 1: always reaches closed eyes, however wide they were
+
+Surprise (2026-12-28): in the emotion clips the upper lids stop at the rim of the iris, which looks attentive, not surprised. Eyes that are
+opened as far as only surprise opens them (WIDE) go `wide` further: the lids rise by about 3.5 of 512 px, until a trace of white shows above
+the iris. It is a function of the motion alone, so a fade into surprise raises them smoothly.
 
 Only the EYE AREA of shut(m) is used (Teacher: eye ellipses on the renderer's deformation maps), so mouth and cheeks do not move.
 The student renderer learns this through its blink phase: its motion input stays bit-identical, i.e. lip sync cannot change.
@@ -27,13 +31,18 @@ FILE = Path(__file__).with_name("eye_blink.json")
 CLOSED_AT = 0.6           # a phase of the blink loop below this share of its open level is the inside of a real blink
 OPEN_AT = 0.95            # the blink reaches out to the first phase above this share
 SOFT = 0.35               # squinting below the floor keeps 35 % of its depth, so disgust still squints more than sad
+WIDE = (5.0, 6.3)         # openness where the lids start to rise further / have risen by all of `wide`; neutral: at most 4.9, surprise: 6.1 or more
+
+
+def _ease(x: torch.Tensor) -> torch.Tensor:
+    return x * x * (3.0 - 2.0 * x)
 
 
 class EyeBlink:
     def __init__(self, spec: dict, device="cpu"):
         t = lambda k: torch.tensor(spec[k], dtype=torch.float32, device=device)          # noqa: E731
         self.w, self.d, self.b = t("w"), t("d"), float(spec["b"])
-        self.target, self.floor = float(spec["target"]), float(spec["floor"])
+        self.target, self.floor, self.wide = float(spec["target"]), float(spec["floor"]), float(spec.get("wide", 0.0))
 
     @classmethod
     def load(cls, path=FILE, device="cpu"):
@@ -43,9 +52,10 @@ class EyeBlink:
         return m.float() @ self.w + self.b
 
     def lift(self, o: torch.Tensor) -> torch.Tensor:
-        """How much a squint is opened. Eyes that are really closing (openness towards 0) are left alone."""
-        k = ((o - 0.3) / 0.9).clamp(0, 1)
-        return (1.0 - SOFT) * (self.floor - o).clamp_min(0.0) * k * k * (3.0 - 2.0 * k)
+        """How much the lids are raised: a squint up to the floor, the eyes of surprise by `wide`. Eyes that are really closing (openness
+        towards 0) are left alone."""
+        squint = (1.0 - SOFT) * (self.floor - o).clamp_min(0.0) * _ease(((o - 0.3) / 0.9).clamp(0, 1))
+        return squint + self.wide * _ease(((o - WIDE[0]) / (WIDE[1] - WIDE[0])).clamp(0, 1))
 
     def eyes(self, m: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
         """m [B,32] raw, s [B] = how far the blink is (0 open .. 1 shut) -> the motion whose EYE AREA is to be shown."""
@@ -103,7 +113,7 @@ class BlinkOrder:
         return out
 
 
-def fit(m, visible, emo, lip_w, target: float = 0.0, floor: float = 2.5, ridge: float = 0.1) -> dict:
+def fit(m, visible, emo, lip_w, target: float = 0.0, floor: float = 2.5, wide: float = 2.6, ridge: float = 0.1) -> dict:
     """m [N,32] raw motion of full-renderer frames, visible [N] visible eye (% of the eye box, eye_open.visible_eye), emo [N] ids,
     lip_w [32] the lip gap read-out: d is the smallest natural movement that changes the openness by 1 and the lip gap by 0."""
     m, y, emo, lw = np.asarray(m, np.float64), np.asarray(visible, np.float64), np.asarray(emo), np.asarray(lip_w, np.float64)
@@ -113,4 +123,4 @@ def fit(m, visible, emo, lip_w, target: float = 0.0, floor: float = 2.5, ridge: 
     C = np.cov((m - np.stack([m[emo == e].mean(0) for e in emo])).T)
     W = np.stack([w, lw], 1)
     d = C @ W @ np.linalg.inv(W.T @ C @ W) @ np.array([1.0, 0.0])
-    return {"w": w.tolist(), "b": float(y.mean() - w @ mu), "d": d.tolist(), "target": target, "floor": floor, "frames": len(m)}
+    return {"w": w.tolist(), "b": float(y.mean() - w @ mu), "d": d.tolist(), "target": target, "floor": floor, "wide": wide, "frames": len(m)}

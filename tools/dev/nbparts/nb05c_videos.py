@@ -56,7 +56,8 @@ IDENTITY_MD = r'''
 The emotion clips of the dataset do not all show the avatar: with the smile removed, the happy clips are another man (face-recognition
 similarity to `ref.jpeg` 0.48, neutral clips 0.93). Stage A learns those faces, and up to 2026-12-26 the final renderer copied them, so an
 emotion change looked like a face swap. B2 now locks every teacher frame to `ref.jpeg` (`qwen_avatar/identity_lock.py`), and this gate proves it
-on the **live engine's** motion: per emotion the face similarity and the skin colour / light against the untouched IMTalker renderer.
+on the **live engine's** motion: per emotion the face similarity and the skin colour / light against the untouched IMTalker renderer, the place,
+size and edge of the head and the place of the nose against the photo, and whether the lips are closed in the silence after the sentence.
 '''
 
 IDENTITY = r'''
@@ -73,7 +74,8 @@ if rc != 0 or not (_ig and _ig.get("pass")):
     if SMOKE_TEST:
         warn("SMOKE: the identity gate did not pass (200 steps are not enough).")
     else:
-        fail("IDENTITY GATE FAILED: at least one emotion is drawn with another face. Do not export or deploy this renderer.")
+        fail("IDENTITY GATE FAILED: at least one emotion shows another face, a moved head or open lips in silence (the failing checks are "
+             "printed above). Do not export or deploy this renderer.")
 else:
-    ok("Identity gate passed: one person in all six emotions.")
+    ok("Identity gate passed: one person in all six emotions, the head never moves, the lips close.")
 '''

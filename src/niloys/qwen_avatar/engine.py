@@ -24,11 +24,15 @@ state is frozen at that calm moment: the face rests (the renderer keeps blinking
 still holds the last speech.
 
 Closed lips (`lip_rest`, 2026-12-26). The pose the student rests in after a sentence often has the lips a little apart, and the
-hold would keep it. qwen_avatar/lip_rest.py reads the lip gap from the motion and closes it while the avatar is silent.
+hold would keep it. qwen_avatar/lip_rest.py leads every emotion to its own resting face with closed lips while the avatar is silent.
 
 Warm emotions (`warm_emotions`, 2026-12-26). All six emotions run side by side (EmotionMotionStudent.enable_warm); set_emotion()
 fades from the shown one to the new one in FADE_FRAMES. Both follow the speech, so the lips keep articulating during a switch and
 the new face is complete after ~0.7 s (before: 1-2 s, the old label was still in the student's memory).
+
+Frame size (`frame_size`, 2026-12-28). The page shows the avatar about 950 px wide, so a 512 px frame was enlarged by the browser and looked
+soft whatever the renderer drew. Renderers with 1024 px textures (student/renderer.py, cfg.hd) draw 1024 px frames; set_frame_size() goes back
+to 512 px while running, for a connection that is too slow for them.
 """
 from __future__ import annotations
 
@@ -62,7 +66,7 @@ class AudioMotionEngine:
                  emotion_pack: str | None = None, emotion: str | None = None,
                  emotion_cfg: float | None = None, emotion_strength: float | None = None,
                  emotion_offset: float | None = None, emotion_clamp: float | None = None,
-                 idle_hold_s: float = 0.0, close_lips: bool = False, warm_emotions: bool = False):
+                 idle_hold_s: float = 0.0, close_lips: bool = False, warm_emotions: bool = False, frame_size: int = 512):
         self.idle_steps = int(np.ceil(float(idle_hold_s) / 0.08)) if idle_hold_s and idle_hold_s > 0 else 0     # 0 = off (offline tools); the service: 1 s
         self._quiet, self._idle = 0, None
         self.device = torch.device(device)
@@ -151,13 +155,14 @@ class AudioMotionEngine:
                 self.lips = None
         self.D = t19.load_distilled_renderer(renderer_path, self.device)
         self.r_dtype = next(self.D.parameters()).dtype
+        self.set_frame_size(frame_size)
         self.blink_len = int(getattr(self.D.cfg, "blink_len", 0) or 0)
         self.guard = self._load_guard(renderer_path)
         self.render_cursor = 0
         self.timing = {"feat_student_ms": 0.0, "render_ms": 0.0}
         print(f"[qwen_avatar] engine ready: context={self.k} lookahead={self.L} "
               f"({self.L * 80} ms) gain={self.gain:.2f} blend={self.blend_frames}f "
-              f"blink_len={self.blink_len} device={self.device} renderer={Path(renderer_path).name} "
+              f"blink_len={self.blink_len} frames={self.frame_size}px device={self.device} renderer={Path(renderer_path).name} "
               f"emotion={self.emotion_info() if self.emotion_pack else 'off'}", flush=True)
         if warmup:
             self.warmup()
@@ -178,6 +183,21 @@ class AudioMotionEngine:
         print(f"[qwen_avatar] renderer range guard active (raw motion within [{float(lo.min()):.1f}, "
               f"{float(hi.max()):.1f}])", flush=True)
         return lo, hi
+
+    @property
+    def frame_sizes(self) -> tuple:
+        """The frame sizes this renderer can draw, smallest first."""
+        c = self.D.cfg
+        n = int(getattr(c, "out_res", 512))
+        return (n, 2 * n) if getattr(c, "hd", False) else (n,)
+
+    def set_frame_size(self, size: int = 0) -> int:
+        """Side length of the frames from now on: the largest this renderer can draw that is not above `size` (0 = no limit)."""
+        n = max([k for k in self.frame_sizes if not size or k <= size] or self.frame_sizes[:1])
+        if hasattr(self.D, "set_size"):
+            self.D.set_size(n)
+        self.frame_size = n
+        return n
 
     def reset(self) -> None:
         self._quiet, self._idle = 0, None
@@ -208,13 +228,15 @@ class AudioMotionEngine:
             motion = self._display_offset(motion)
         self._silent = self._silent + 1 if quiet else 0     # unlike _quiet not restarted by an emotion change: the lips stay shut
         if self.lips is not None:
-            motion = self.lips.apply(motion, self._silent)
+            motion = self.lips.apply(motion, self._silent, self._shares())
         self.timing["feat_student_ms"] = (time.perf_counter() - t0) * 1000.0
         return motion
 
     IDLE_RMS = 0.003                                         # ~ -50 dBFS: digital silence and the TTS noise floor
     FADE_FRAMES = 18                                         # 720 ms between two emotions (warm emotions); 12 looked like a snap
-    _fade, _fading = None, False                             # (weights at the start, target label, frames done)
+    FADE_LONG = {"happy": (25, 30), "surprise": (22, 30)}    # (into, out of): these two move the face about twice as far as the others, and
+    #                                                          in the same 720 ms that looked rushed (2026-12-28)
+    _fade, _fading = None, False                             # (weights at the start, target label, frames done, frames in all)
     blinks = None                                            # eye_blink.BlinkOrder; None = the renderer's plain blink loop
     lips, _silent = None, 0                                  # closed lips in silence (lip_rest.LipRest); off by default
     idle_steps, _quiet, _idle = 0, 0, None                   # hold off unless the constructor sets it
@@ -222,14 +244,29 @@ class AudioMotionEngine:
 
     def _fade_step(self) -> None:
         """Emotion weights of the next two frames (smoothstep from the weights shown now to the new emotion)."""
-        start, label, n = self._fade
-        k = ((torch.arange(2, device=start.device) + n + 1) / self.FADE_FRAMES).clamp(max=1.0)[:, None]
+        start, label, n, total = self._fade
+        k = ((torch.arange(2, device=start.device) + n + 1) / total).clamp(max=1.0)[:, None]
         k = k * k * (3.0 - 2.0 * k)
         target = torch.zeros_like(start)
         target[label] = 1.0
         self.model.set_weights(start[None] * (1.0 - k) + target[None] * k)
         self._fading = True
-        self._fade = (start, label, n + 2) if n < self.FADE_FRAMES else None       # the last call sets both frames to 1
+        self._fade = (start, label, n + 2, total) if n < total else None           # the last call sets both frames to 1
+
+    def fade_frames(self, old: str, new: str) -> int:
+        """Length of a fade between two emotions."""
+        return max(self.FADE_FRAMES, self.FADE_LONG.get(new, (0, 0))[0], self.FADE_LONG.get(old, (0, 0))[1])
+
+    def _shares(self):
+        """[2,7] weights of the emotions (columns = emotion ids, last = the original adapter) in the two frames of this step, without warm
+        emotions all or nothing; None without an emotion pack."""
+        if not self.emotion_pack:
+            return None
+        if getattr(self.model, "warm", False):
+            return self.model.rt_weights
+        w = torch.zeros(2, 7, device=self.device)
+        w[:, self._EMO.emotion_index(self.emo["emotion"])] = 1.0
+        return w
 
     def _student_step(self, z: torch.Tensor, quiet: bool) -> torch.Tensor:
         """One student step, with the idle hold (module docstring): from the idle_steps-th silent step on, every step is computed
@@ -300,6 +337,7 @@ class AudioMotionEngine:
         warm = getattr(self.model, "warm", False)
         new = req.get("emotion", self.emo["emotion"]) != self.emo["emotion"]
         fade = warm and new and bool(req.get("blend"))
+        frames = max(self.fade_frames(self.emo["emotion"], req.get("emotion", self.emo["emotion"])), self._fade[3] if self._fade else 0)
         changed = any(k in req and req[k] != self.emo.get(k) for k in ("emotion", "cfg", "strength")[1 if warm else 0:])
         for k in ("emotion", "cfg", "strength", "offset", "clamp"):
             if k in req:
@@ -309,7 +347,7 @@ class AudioMotionEngine:
                                strength=self.emo["strength"], clamp=self.emo.get("clamp"))
         if fade:
             self.model.set_weights(start[None])
-            self._fade = (start, self._EMO.emotion_index(self.emo["emotion"]), 0)
+            self._fade = (start, self._EMO.emotion_index(self.emo["emotion"]), 0, frames)
         elif new:
             self._fade = None                                   # a hard cut was asked for
         elif self._fade is not None:

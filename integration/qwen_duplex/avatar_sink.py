@@ -179,6 +179,10 @@ class AvatarSink:
         self.viewer = bool(on)
         await self._send_json({'type': 'viewer', 'on': self.viewer})
 
+    async def slow_link(self):
+        """The browser's sound runs dry again and again: the service goes on with smaller frames."""
+        await self._send_json({'type': 'slow_link'})
+
     async def end_reply(self):
         """Nothing to flush: the service plays silence as soon as its queue drains."""
         return

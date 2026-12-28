@@ -384,10 +384,17 @@ let pac=null;
 const av={frames:[],sources:new Set(),playhead:0,clauses:new Map(),timers:new Set(),rebuffers:0,skipped:0};
 function pctx(){if(!pac)pac=new (window.AudioContext||window.webkitAudioContext)({sampleRate:24000,latencyHint:'interactive'});return pac;}
 function outLatency(c){return c.outputLatency||c.baseLatency||0;}
+/* The connection is too slow for the large frames if the sound runs dry three times in 20 s: ask for small ones, once per connection. */
+const slow={at:[],sent:false};
+function ranDry(){const n=performance.now();slow.at=slow.at.filter(x=>n-x<20000);slow.at.push(n);
+  if(!slow.sent&&slow.at.length>=3){slow.sent=true;send({type:'slow'});}}
+/* A frame may have any size; the canvas follows it, the page scales the canvas. */
+function paint(b){const w=b.width||512,h=b.height||512;if(vid.width!==w||vid.height!==h){vid.width=w;vid.height=h;vctx.imageSmoothingQuality='high';}
+  vctx.drawImage(b,0,0,w,h);}
 function drawJpeg(u8){
   vid.style.display='block';
   const blob=new Blob([u8],{type:'image/jpeg'});
-  createImageBitmap(blob).then(b=>{vctx.drawImage(b,0,0,512,512);b.close();}).catch(()=>{});
+  createImageBitmap(blob).then(b=>{paint(b);b.close();}).catch(()=>{});
 }
 function avFlush(){
   for(const e of av.sources){try{e.s.stop()}catch(err){}}
@@ -416,7 +423,7 @@ function handleBinary(buf){
   if(c.state!=='running'){drawJpeg(jpeg);return;}          // no click yet: video only
   const now=c.currentTime;
   let t=av.playhead;
-  if(t<now+0.01){if(av.playhead>0)av.rebuffers++;t=now+AV_JITTER;}   // start, or underrun
+  if(t<now+0.01){if(av.playhead>0){av.rebuffers++;ranDry();}t=now+AV_JITTER;}   // start, or underrun
   else if(!epoch&&t-now>AV_MAX_BUF){av.skipped++;return;}          // clock drift: drop idle
   const i16=new Int16Array(pcm.buffer,0,pcm.byteLength>>1);
   const f=new Float32Array(i16.length);
@@ -438,7 +445,7 @@ function avDraw(){
     // Newest due frame that is decoded. A frame still being decoded is shown one screen refresh later; it used to be thrown away.
     const at=pac.currentTime-outLatency(pac);let k=-1;
     for(let i=0;i<av.frames.length&&av.frames[i].t<=at;i++)if(av.frames[i].bmp)k=i;
-    if(k>=0){vid.style.display='block';vctx.drawImage(av.frames[k].bmp,0,0,512,512); for(const f of av.frames.splice(0,k+1))f.bmp?.close?.();}
+    if(k>=0){vid.style.display='block';paint(av.frames[k].bmp); for(const f of av.frames.splice(0,k+1))f.bmp?.close?.();}
   }
   requestAnimationFrame(avDraw);
 }

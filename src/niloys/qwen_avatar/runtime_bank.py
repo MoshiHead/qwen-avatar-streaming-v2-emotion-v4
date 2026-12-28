@@ -95,7 +95,7 @@ def runtime_sequences(base, pack, renderer, mimi, data, clips, device, n_session
         spoken[n_sil:n_sil + len(B)] = True
         spoken &= np.convolve(loud, np.ones(9), "same") > 0
         shown = np.concatenate([np.zeros(engine.L, bool), spoken])[:len(pcm)]        # the motion is `L` steps behind the audio
-        for kind, a, b in windows(shown, 2 * at, len(M), engine.FADE_FRAMES):
+        for kind, a, b in windows(shown, 2 * at, len(M), engine.fade_frames(EMOS[ea], EMOS[eb])):
             out.append((kind, M[a:b].clone(), eb if a >= 2 * at - 4 else ea, val, f"live_{i}_{EMOS[ea]}_{EMOS[eb]}_{where}"))
     n = {k: sum(len(m) for kk, m, *_ in out if kk == k) for k in ("rest", "switch")}
     log(f"live motions: {n_sessions} sessions (all 30 emotion changes x {', '.join(WHERE)}) through the real engine in "

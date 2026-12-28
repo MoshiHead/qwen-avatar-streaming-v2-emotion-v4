@@ -70,6 +70,7 @@ from qwen_avatar import renderer_regions as RR                                  
 from qwen_avatar.dataset import atomic_write_text                                   # noqa: E402
 from qwen_avatar.emotion import NULL_IDX, NUM_EMOTIONS, eased_offset, offset_table   # noqa: E402
 from qwen_avatar.eye_blink import EyeBlink, loop_blinks                              # noqa: E402
+from qwen_avatar.identity_lock import VERSION as LOCK_VERSION                        # noqa: E402
 from qwen_avatar.monitor import Log, fmt_s, gpu_line                                 # noqa: E402
 from qwen_avatar.train import atomic_torch_save                                      # noqa: E402
 
@@ -151,11 +152,12 @@ def undot(x):
 class Teacher:
     """IMTRenderer on the avatar reference, with the runtime blink composite."""
 
-    def __init__(self, ckpt, ref, blink, device, imtalker_dir=_IMT, blink_mode="delta", tone_fix=False):
+    def __init__(self, ckpt, ref, blink, device, imtalker_dir=_IMT, blink_mode="delta", tone_fix=False, blink_cache=True):
         """tone_fix: add ONE constant per-channel colour offset to every rendered frame so that the motion latent of
         ref.jpeg draws ref.jpeg's own mean colour. The stage A fine-tune can drift the global colour of the avatar
         (v3: -11 / 255 on every channel, with identical face geometry); the narrow students are gated against the
-        ORIGINAL narrow renderer, which keeps ref.jpeg's colours, so they must not be distilled towards the drift."""
+        ORIGINAL narrow renderer, which keeps ref.jpeg's colours, so they must not be distilled towards the drift.
+        blink_cache=False: decode the blink loop per frame instead of keeping its maps (several GB) for the whole run."""
         _imt_path(imtalker_dir)
         self.tone = torch.zeros(1, 3, 1, 1, device=device)
         from PIL import Image
@@ -181,23 +183,27 @@ class Teacher:
             self.m_r = self.gen.latent_token_decoder(self.gen.adapt(self.ref_x, self.g_r))
         self.blink_mode = blink_mode if blink else "none"
         self.blink_len = 0
-        self.blink_maps = self.eye_masks = self.open_maps = None
+        self.blink_maps = self.eye_masks = self.open_maps = self.blink_motion = None
         if blink and blink_mode != "none":
             bm = _motion_from_payload(torch.load(str(blink), map_location="cpu", weights_only=False))
             parts = None
+            open_idx = int((bm - bm.median(0).values).norm(dim=-1).argmin())
             with torch.no_grad():
-                for s in range(0, bm.shape[0], 16):
+                for s in range(0, bm.shape[0], 16) if blink_cache else ():
                     sub = bm[s:s + 16].to(device)
                     maps = self.gen.latent_token_decoder(self.gen.adapt(sub, self.g_r.expand(sub.shape[0], -1)))
                     parts = [[] for _ in maps] if parts is None else parts
                     for i, mp in enumerate(maps):
                         parts[i].append(mp.half())          # 367 x 6 levels: fp16 halves ~6 GB
-            self.blink_maps = [torch.cat(p) for p in parts]
-            self.eye_masks = [_eye_mask(m.shape[-2], m.shape[-1], device) for m in self.blink_maps]
-            self.blink_len = int(bm.shape[0])
             # "eyes open" phase: blink latent closest to the median blink latent
-            self.open_idx = int((bm - bm.median(0).values).norm(dim=-1).argmin())
-            self.open_maps = [m[self.open_idx:self.open_idx + 1].float() for m in self.blink_maps]
+            self.open_idx = open_idx
+            if blink_cache:
+                self.blink_maps = [torch.cat(p) for p in parts]
+            else:
+                self.blink_motion = bm.to(device)
+            self.open_maps = [m.float() for m in self._blink(torch.tensor([open_idx], device=device))]
+            self.eye_masks = [_eye_mask(m.shape[-2], m.shape[-1], device) for m in self.open_maps]
+            self.blink_len = int(bm.shape[0])
             act = torch.stack([(bm[t] - bm[self.open_idx]).norm() for t in range(bm.shape[0])])
             self.blink_active = (act > act.max() * 0.15).nonzero().flatten().tolist()
             if blink_mode == "motion":
@@ -210,6 +216,13 @@ class Teacher:
             print("[teacher] tone fix: ref.jpeg latent drawn by the teacher is off by RGB "
                   f"{[round(-float(v) * 255, 1) for v in self.tone.flatten()]} (0-255); "
                   "a constant offset removes it from every teacher frame", flush=True)
+
+    @torch.no_grad()
+    def _blink(self, idx):
+        """The motion maps of the blink loop at the phases idx."""
+        if self.blink_maps is not None:
+            return [m.index_select(0, idx) for m in self.blink_maps]
+        return self.gen.latent_token_decoder(self.gen.adapt(self.blink_motion[idx], self.g_r.expand(len(idx), -1)))
 
     eye = None                                            # blink_mode "motion" (eye_blink.py): the eyes really close, in every emotion
 
@@ -240,10 +253,10 @@ class Teacher:
         if self.eye is not None:
             m_c = self._eye_area(m_c, motion, idx)
             idx = None if idx is None else self.blink_gaze[idx]            # of the loop itself only the small gaze shifts are left
-        if self.blink_maps is not None and idx is not None:
+        if self.open_maps is not None and idx is not None:
             comp = []
-            for cur, bl, mk, op in zip(m_c, self.blink_maps, self.eye_masks, self.open_maps):
-                comp.append(blink_composite(cur, bl.index_select(0, idx).float(), mk, op,
+            for cur, bl, mk, op in zip(m_c, self._blink(idx), self.eye_masks, self.open_maps):
+                comp.append(blink_composite(cur, bl.float(), mk, op,
                                             "delta" if self.eye is not None else self.blink_mode))
             m_c = tuple(comp)
         m_r = tuple(m.expand(B, -1, -1, -1) for m in self.m_r)
@@ -259,12 +272,14 @@ class IdentityTeacher:
     avatar (happy is another man); without this the narrow renderer copies those faces and an emotion change looks like a face swap.
     Everything except render() is the wrapped teacher's."""
 
-    def __init__(self, teacher, base, lock, share: dict, workers: int = 0):
-        """base: Teacher of the UNTOUCHED renderer (no blinks, tone_fix); lock: IdentityLock; share: identity_lock.fit_share."""
+    def __init__(self, teacher, base, lock, shares: dict, workers: int = 0, spec: dict | None = None):
+        """base: Teacher of the UNTOUCHED renderer (tone_fix; blinks like `teacher`); lock: IdentityLock; shares: identity_lock.fit_shares;
+        spec: identity_lock.own_head_spec (where the head stands in the happy and surprise pictures of both renderers)."""
         from concurrent.futures import ThreadPoolExecutor
         import cv2
         from qwen_avatar.identity_lock import usable_cpus
-        self.teacher, self.base, self.lock, self.share = teacher, base, lock, share
+        self.teacher, self.base, self.lock, self.shares, self.spec = teacher, base, lock, shares, spec
+        self.mouth = None                                    # a function (frames, motion) -> frames with the student's mouth, for render()
         self.workers = workers or min(13, usable_cpus())
         cv2.setNumThreads(1)                                 # the pool is the parallelism: one frame per core
         self.pool = ThreadPoolExecutor(self.workers)
@@ -276,14 +291,17 @@ class IdentityTeacher:
         return getattr(self.teacher, name)
 
     def render(self, motion, phase=None):
-        return self.begin(motion, phase)()
+        x = self.begin(motion, phase)()
+        return x if self.mouth is None else self.mouth(x, motion)
 
     @torch.no_grad()
-    def begin(self, motion, phase=None):
-        """Draws both faces and starts the optical flow on the CPU -> a function that returns render()'s frames."""
-        from qwen_avatar.identity_lock import upper_of
+    def begin(self, motion, phase=None, flow: bool = False):
+        """Draws both faces and starts the optical flow on the CPU -> a function that returns render()'s frames (flow=True: and their flow
+        to the photo, [B,2,512,512] px). Without the student's mouth: the lips are not taught, see student/mouth.py."""
+        from qwen_avatar.identity_lock import bones_of, upper_of
         t = self.teacher
-        m = motion.to(t.device, torch.float32)
+        raw = motion.float().cpu().numpy()
+        m, bone = torch.from_numpy(raw).to(t.device), bones_of(raw, self.shares, self.spec)
         e = t.render(m, phase)
         x = e
         if phase is not None and self.active:                # the flow is measured with open eyes: a moving lid is no expression
@@ -291,32 +309,58 @@ class IdentityTeacher:
             if bool(shut.any()):
                 x = e.clone()
                 x[shut] = t.render(m[shut.to(m.device)]).to(e)
-        up = upper_of(m.cpu().numpy(), self.share)
-        done = torch.no_grad()(self.lock.begin(self.base.render(m).to(e) * 255, x * 255, up, e * 255, run=self.pool.map))
-        return lambda: done() / 255.0
+        up = upper_of(raw, self.shares)
+        b = self.base.render(m).to(e)
+        o, own = b, torch.from_numpy(up < 0.999)             # happy, surprise and their fades: the untouched renderer's own eyes and blinks
+        if phase is not None and self.base.blink_len and bool(own.any()):
+            o = b.clone()
+            o[own.to(b.device)] = self.base.render(m[own.to(m.device)], phase[own.to(phase.device)]).to(e)
+        done = torch.no_grad()(self.lock.begin(b * 255, x * 255, up, e * 255, run=self.pool.map, flow=flow, own=o * 255, bone=bone, bone_x=bone))
+
+        def frames():
+            out = done()
+            return (out[0] / 255.0, out[1]) if flow else out / 255.0
+        return frames
 
 
-def identity_teacher(teacher, base_ckpt, ref_path, lm, share, device, imtalker_dir=_IMT):
+def own_teacher(base_ckpt, ref_path, blink, device, eyes, imtalker_dir=_IMT):
+    """The untouched renderer with the same blinks. eyes: (target, floor) of the calibrated EyeBlink, None = no blinks."""
+    base = Teacher(base_ckpt, ref_path, blink if eyes else None, device, imtalker_dir, "motion" if eyes else "none", tone_fix=True, blink_cache=False)
+    if eyes:
+        base.eye.target, base.eye.floor = (float(v) for v in eyes)
+    return base
+
+
+def identity_teacher(teacher, base_ckpt, ref_path, lm, shares, device, imtalker_dir=_IMT, spec=None, blink=None):
     from qwen_avatar.identity_lock import IdentityLock
-    base = Teacher(base_ckpt, ref_path, None, device, imtalker_dir, "none", tone_fix=True)
+    eye = getattr(teacher, "eye", None)
+    base = own_teacher(base_ckpt, ref_path, blink, device, (eye.target, eye.floor) if eye is not None and blink else None, imtalker_dir)
     ref_u8 = (teacher.ref[0].permute(1, 2, 0).cpu().numpy() * 255).round().astype(np.uint8)
-    return IdentityTeacher(teacher, base, IdentityLock(ref_u8, lm), share)
+    return IdentityTeacher(teacher, base, IdentityLock(ref_u8, lm), shares, spec=spec)
 
 
-def bank_share(bank, n_max: int = 20000, seed: int = 0) -> dict:
-    """fit_share on the bank's own labelled motions: real clips, LoRA output, original adapter (never fades)."""
-    from qwen_avatar.identity_lock import fit_share
+def bank_spec(bank):
+    """identity_lock.own_head_spec for the real neutral, happy and surprise clips of the bank; None if it was not measured on these clips."""
+    from qwen_avatar.identity_lock import OWN, own_head_spec
+    S = bank["seqs"][0]
+    use = [(m, e) for m, e, v in zip(S["m"], S["emo"], S["val"]) if not v and e in (0, *OWN)]
+    return own_head_spec(torch.cat([m for m, _ in use]).numpy(), np.concatenate([np.full(len(m), e) for m, e in use])) if use else None
+
+
+def bank_shares(bank, n_max: int = 20000, seed: int = 0) -> dict:
+    """fit_shares on the bank's own labelled motions: real clips, LoRA output, original adapter (never fades)."""
+    from qwen_avatar.identity_lock import OWN, fit_shares
     M, y = [], []
     for c in (0, 1, 2):
         for m, e, v in zip(bank["seqs"][c]["m"], bank["seqs"][c]["emo"], bank["seqs"][c]["val"]):
             if not v:
                 M.append(m)
-                y += [float(e == 1)] * m.shape[0]
+                y += [int(e)] * m.shape[0]
     M, y = torch.cat(M).numpy(), np.array(y)
-    if not 0 < y.sum() < len(y):
-        raise SystemExit("identity lock: the bank needs happy and other motions")
+    if not all((y == e).any() for e in OWN) or np.isin(y, OWN).all():
+        raise SystemExit("identity lock: the bank needs happy, surprise and other motions")
     i = np.random.default_rng(seed).permutation(len(y))[:n_max]
-    return fit_share(M[i], y[i])
+    return fit_shares(M[i], y[i])
 
 
 # ---------------------------------------------------------------- face regions (PersonaPlex mask)
@@ -396,9 +440,12 @@ def bank_hash(args, stage):
             for f in (eye_blink.FILE, lip_rest.FILE):
                 h.update(Path(f).read_bytes())
             h.update(f"runtime={getattr(args, 'runtime_sessions', 0)};cats={getattr(args, 'cat_weights', None)};pb={getattr(args, 'p_blink', None)};lips={lip_rest.TARGET};"
-                     f"fade={engine.AudioMotionEngine.FADE_FRAMES};".encode())
+                     f"fade={engine.AudioMotionEngine.FADE_FRAMES},{sorted(engine.AudioMotionEngine.FADE_LONG.items())};".encode())
         if getattr(args, "identity_base", ""):               # one identity (2026-12-27): a renderer without it is stale
-            h.update(b"identity_lock=1;")
+            from qwen_avatar.identity_lock import HEAD, MOUTH
+            h.update(f"identity_lock={LOCK_VERSION};skin={getattr(args, 'skin_from', 0)};flow={getattr(args, 'flow_weight', 0)};".encode())
+            for f in (HEAD, MOUTH):
+                h.update(Path(f).read_bytes() if Path(f).is_file() else b"-")
     h.update(stage.encode())
     for f in (args.base, args.emotion_pack if stage == "final" else ""):
         if f:
@@ -575,9 +622,14 @@ def frozen_state(D):
 
 def assert_frozen(D, ref, where):
     """The student's input normalisation and the avatar's base frame must stay EXACTLY the original
-    renderer's (the runtime feeds RAW motion; identity = base_frame)."""
+    renderer's (the runtime feeds RAW motion; identity = base_frame). A renderer with a fixed head outline (cfg.still) shows the photo
+    itself on and outside of it: only inside is its base frame the original's."""
+    inside = D.still.detach().cpu() == 1 if getattr(D.cfg, "still", False) else None
     for k in FROZEN:
-        if not torch.equal(getattr(D, k).detach().cpu(), ref[k]):
+        x, y = getattr(D, k).detach().cpu(), ref[k]
+        if k == "base_frame" and inside is not None:
+            x, y = x * inside, y * inside
+        if not torch.equal(x, y):
             raise SystemExit(f"{where}: the student's `{k}` differs from the original renderer's. The input "
                              "space / avatar identity must not change; this checkpoint is not compatible.")
 
@@ -1063,6 +1115,10 @@ def parse_args(argv=None):
                     "student (student/renderer.py); empty = the init's own network")
     ap.add_argument("--detail_lr", type=float, default=0.0, help="peak learning rate of the detail branch (0 = --lr): it starts from "
                     "zero while the rest of the network is already trained")
+    ap.add_argument("--skin_from", type=int, default=0, help="e.g. 64: the student moves the photo's own fine skin texture with a small "
+                    "flow field predicted from its 64-px features (student/renderer.py) instead of redrawing pores; 0 = the init's own network. "
+                    "Needs --identity_base")
+    ap.add_argument("--flow_weight", type=float, default=0.05, help="loss per pixel of error of that flow (inside the skin)")
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--eval_every", type=int, default=1000)
     ap.add_argument("--eval_frames", type=int, default=16, help="frames per emotion in the evaluation set")
@@ -1085,6 +1141,8 @@ def parse_args(argv=None):
         raise SystemExit("--runtime_sessions needs --mimi (weights/mimi.safetensors)")
     if a.identity_base and a.stage != "final":
         raise SystemExit("--identity_base belongs to --stage final (B1 is only the start of B2)")
+    if a.skin_from and not a.identity_base:
+        raise SystemExit("--skin_from needs --identity_base (the identity lock provides the skin and its flow)")
     if not a.cat_weights:
         a.cat_weights = STAGE_WEIGHTS[a.stage]
     return a
@@ -1191,7 +1249,6 @@ def main(argv=None):
         n0 = D.num_params()
         D = add_detail(D, [int(x) for x in a.detail_widths.split(",")])
         log(f"detail branch {a.detail_widths} (64 .. 512 px) added: {n0:,} -> {D.num_params():,} params; starts as the init's exact frames")
-    student_cfg = asdict(D.cfg)
     frozen = frozen_state(orig)
     assert_frozen(D, frozen, f"--init {a.init}")
     blink_len = int(getattr(D.cfg, "blink_len", 0) or 0)
@@ -1219,13 +1276,32 @@ def main(argv=None):
     eye_thr = 0.0
     if getattr(teacher, "eye", None) is not None:
         eye_thr = calibrate_eyes(teacher, bank, log)
-    share = None
+    shares = mouth = None
     if a.identity_base:
         if ref_lm is None:
             raise SystemExit("--identity_base needs the face landmarks of ref.jpeg (face_alignment)")
-        share = bank_share(bank)
-        teacher = identity_teacher(teacher, a.identity_base, a.ref, ref_lm, share, device, a.imtalker_dir)
-        log("identity lock ON: every teacher frame keeps the face of ref.jpeg; only the expression comes from stage A")
+        from qwen_avatar.identity_lock import own_mouth
+        mouth, shares, spec = own_mouth(ref_u8), bank_shares(bank), bank_spec(bank)
+        if mouth is None:
+            raise SystemExit("own_mouth.pt is missing or was made for another photo than --ref (tools/dev/mouth/README.md)")
+        teacher = identity_teacher(teacher, a.identity_base, a.ref, ref_lm, shares, device, a.imtalker_dir, spec, a.blink)
+        log("identity lock ON: every teacher frame keeps the face and the head outline of ref.jpeg; only the expression comes from stage A")
+        log("   happy, surprise: " + ("their longer head is taken out, the expression stays (own_head.json)" if spec else
+                                      "own_head.json was not measured on these clips, their head stays as it is drawn"))
+        if a.skin_from and D.flow is None:
+            from student.renderer import add_skin, static_skin
+            n0, skin = D.num_params(), torch.from_numpy(teacher.lock.skin / 255.0).permute(2, 0, 1)
+            D, x = add_skin(D, skin, a.skin_from), torch.cat([m[::max(1, len(m) // 2)][:2] for m in bank["seqs"][1]["m"] + bank["seqs"][0]["m"]])
+            x = x[torch.linspace(0, len(x) - 1, 32).long()].to(device)            # LoRA output and clips of every emotion
+            with torch.no_grad():                                                 # zero flow: D still draws the init's frames
+                D.cfg.skin_static = static_skin(D, *(torch.cat(z) for z in zip(*((D(q, None).float(), F.avg_pool2d(
+                    teacher.begin(q, None, flow=True)()[1], D.cfg.out_res // a.skin_from)) for q in x.split(4)))))
+            log(f"moving skin from {a.skin_from} px features added: {n0:,} -> {D.num_params():,} params; the init's frames show "
+                f"{100 * D.cfg.skin_static:.0f} % of the photo's texture at its old place")
+        D = teacher.lock.onto(D, mouth[0])                   # lips, teeth, outline and skin are the photo's own from here on, and stay as they are
+        frozen = frozen_state(D)
+        teacher.mouth = lambda x, m, D=D: D.put_mouth(x, torch.max(torch.min(m.to(x.device).float(), bank["range_hi"].to(x.device)),
+                                                                   bank["range_lo"].to(x.device)))       # checks compare like with like
         for _ in range(2):                                   # the first call also loads kernels and buffers
             t0 = time.time()
             float(teacher.render(probe[:2 * a.batch + 1].to(device)).sum())
@@ -1256,8 +1332,14 @@ def main(argv=None):
     save_eval_png(out / "eval" / "step_000000_init.png", ev, S0, None)
 
     # ---- training state
+    student_cfg = asdict(D.cfg)
     D.train()
-    groups = [{"params": [p for n, p in D.named_parameters() if p.requires_grad and not n.startswith("detail")], "mult": 1.0}]
+    flow_mask = None                                         # where the flow of the skin is trained, at the size of the student's flow
+    if a.skin_from:
+        flow_mask = F.avg_pool2d(torch.from_numpy(np.ascontiguousarray(teacher.lock.moves))[None, None].to(device), D.cfg.out_res // a.skin_from)
+    groups = [{"params": [p for n, p in D.named_parameters() if p.requires_grad and not n.startswith(("detail", "flow."))], "mult": 1.0}]
+    if D.flow is not None:                                   # a small new head: it may learn faster than the trained network
+        groups.append({"params": list(D.flow.parameters()), "mult": 3.0})
     if D.detail is not None:
         groups.append({"params": [p for n, p in D.named_parameters() if p.requires_grad and n.startswith("detail")],
                        "mult": (a.detail_lr or a.lr) / a.lr})
@@ -1308,6 +1390,8 @@ def main(argv=None):
             phs = torch.cat([PH.to(device), torch.tensor([open_ph], device=device)])
         Mg = torch.max(torch.min(M, guard[1].to(device)), guard[0].to(device))     # the runtime's range guard
         begin = getattr(teacher, "begin", None)
+        if flow_mask is not None:
+            return rng, Mg, phs, begin(Mg, phs, flow=True)
         return rng, Mg, phs, begin(Mg, phs) if begin else lambda: teacher.render(Mg, phs)
 
     acc, nacc = {}, 0
@@ -1318,9 +1402,16 @@ def main(argv=None):
             gr["lr"] = lr_at(step) * gr.get("mult", 1.0)
         _, Mg, phs, frames = ahead
         tgt = frames()                                                     # the SAME guarded motion for both
+        tgt, tgt_flow = tgt if flow_mask is not None else (tgt, None)
+        if D.mouth is not None:                                            # no error where only the mouth part is seen
+            with torch.no_grad():
+                tgt = D.put_mouth(tgt.float(), Mg, solid=True)
         ahead = draw()                                                     # its optical flow runs on the CPU while the GPU trains on this batch
-        pred = D(Mg, phs)
+        pred, flow = D(Mg, phs, return_flow=True) if flow_mask is not None else (D(Mg, phs), None)
         loss, parts = distill_loss(pred, tgt, mask, vgg, a, a.batch, a.anchor_weight)
+        if flow is not None:
+            err = ((flow - F.avg_pool2d(tgt_flow, D.cfg.out_res // a.skin_from)).abs() * flow_mask).sum() / (2 * len(flow) * flow_mask.sum())
+            loss, parts["flow_px"] = loss + a.flow_weight * err, err
         opt.zero_grad(set_to_none=True)
         loss.backward()
         gn = torch.nn.utils.clip_grad_norm_(D.parameters(), 1.0)
@@ -1328,7 +1419,8 @@ def main(argv=None):
         with torch.no_grad():
             d = min(a.ema, (1 + step) / (10 + step))
             for pe, pd in zip(ema.parameters(), D.parameters()):
-                pe.mul_(d).add_(pd.detach(), alpha=1 - d)
+                if pd.requires_grad:                                       # the photo's own parts stay bit-identical
+                    pe.mul_(d).add_(pd.detach(), alpha=1 - d)
         step += 1
         for k_, v_ in (("loss", loss), ("gn", gn), *parts.items()):
             acc[k_] = acc.get(k_, 0.0) + float(v_.detach())
@@ -1368,7 +1460,7 @@ def main(argv=None):
                                        "detail": m.get("detail"), "gate_pass": g["pass"],
                                        "score": score, "ref_landmarks": ref_lm, "frozen": list(FROZEN),
                                        "range_guard": [guard[0].tolist(), guard[1].tolist()],
-                                       **({"identity_lock": {"tool": "stage B2", "share": share}} if share else {})}}
+                                       **({"identity_lock": {"tool": "stage B2", "version": LOCK_VERSION, "shares": shares, "head": teacher.spec}} if shares else {})}}
             atomic_torch_save(pk, out / "packs" / f"step{step:06d}.pt")
             atomic_torch_save(pk, out / "last.pt")
             if g["pass"] and (best_pass is None or score > best_pass["score"]):
@@ -1393,7 +1485,15 @@ def main(argv=None):
             "best_any": best_any, "baseline_gate_pass": g0["pass"]}
     if best_pass is not None:
         final_name = "renderer_early.pt" if a.stage == "early" else "renderer_emotion_final.pt"
-        shutil.copyfile(out / "best_pass.pt", out / final_name)
+        if mouth is not None and D.flow is not None:         # the same network with the textures for 1024 px frames
+            from student.renderer import build, packed
+            pk = torch.load(out / "best_pass.pt", map_location="cpu", weights_only=False)
+            N = build(**pk["cfg"])
+            N.load_state_dict(pk["model"])
+            N = teacher.lock.with_hd(N, *mouth)
+            atomic_torch_save({**pk, "cfg": asdict(N.cfg), "model": packed(N)}, out / final_name)
+        else:
+            shutil.copyfile(out / "best_pass.pt", out / final_name)
         shutil.copyfile(out / "best_gate.json", out / "gate.json")
         info.update({"renderer": str(out / final_name), "gate": "PASS"})
         atomic_write_text(out / "renderer_info.json", json.dumps(info, indent=1, default=float))

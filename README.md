@@ -91,7 +91,8 @@ scripts/
   run_teacher.sh        the production PersonaPlex + IMTalker configuration (teacher / live server)
   env.sh                shared environment (DATA_DIR, RUN_DIR, LOG_DIR, ADAPTER, PYTHONPATH)
 src/niloys/qwen_avatar/ the adapter: data generation, features, training, runtime engine, service
-src/niloys/student/     CausalMotionStudent + DistilledRenderer (shipped architectures, unchanged)
+src/niloys/student/     CausalMotionStudent + DistilledRenderer (shipped architectures; the emotion renderer adds the photo's own
+                        mouth, skin texture and head outline: mouth.py, renderer.py)
 src/niloys/live/        production try19 PersonaPlex + IMTalker server code (the teacher)
 src/niloys/*.py         production fast paths (int4 trunk, parallel depformer, Mimi graph, TensorRT)
 src/imtalker/           IMTalker live-pipeline code the teacher imports
@@ -102,6 +103,7 @@ tools/dev/              notebook generators (edit these, not the .ipynb): make_n
                         make_fast_stream_notebook.py (04, built from 03; NOTE: regenerating 04 with it
                         drops the emotion cells s4-e01..e04 and the emotion config, re-add them),
                         make_emotion_notebooks.py (05, 06), make_predictor_notebooks.py (07, 08)
+tools/dev/mouth/        only for another avatar photo: makes own_mouth.pt and own_head.json (README.md inside)
 emotion_models/         renderer_emotion_final.pt, the emotion renderer with one identity (used by notebook 04)
 integration/qwen_duplex the Qwen assistant files that talk to the avatar service (+ apply script)
 ```
@@ -388,13 +390,13 @@ way out: it keeps the person but draws sad / angry / disgust too weakly.
 
 * `identity_lock.py` corrects the **training targets**: the untouched renderer's frame (the person) is moved by a small dense flow to where the
   expression has its brows, cheeks and jaw, and gets its furrows, mouth and eyelids. For happy only the lower face may follow the clip.
-  Nothing is blended or overlaid while streaming: the live renderer is one network of the same size and speed with one base frame.
+  These are training pictures only. While streaming nothing is corrected or blended: the renderer draws every frame from the motion alone.
 * **05c / B2** always trains on such targets (`--identity_base weights/renderer.ckpt`); a renderer without it counts as stale.
   The targets are made on the GPU; only the optical flow runs on the CPU, one step ahead, while the GPU trains. (The first version did all of
   it on the CPU: 0.17 s per frame, 13 frames per step, 0.9 it/s. Same targets, so such a run can be stopped and resumed with this code.)
-* `refit_identity.py` corrects a finished renderer without the dataset and without stage A (also on a CPU, about 60 minutes here).
-  **`emotion_models/renderer_emotion_final.pt` was made this way** from the renderer of 2026-12-26; notebook 04 uses it until the renderer
-  of `EMOTION_MODELS_REPO` is identity-locked itself. Motion, lip timing, emotion pack and predictor are unchanged.
+* `refit_identity.py` corrects a finished renderer without the dataset and without stage A (also on a CPU, a few hours).
+  **`emotion_models/renderer_emotion_final.pt` is made this way** (now with version 3 of the lock, see below); notebook 04
+  uses it until the renderer of `EMOTION_MODELS_REPO` has the same version. Motion, lip timing, emotion pack and predictor are unchanged.
 * `identity_check.py` is the new gate (05c, before the export): it fails if an emotion shows another face or another skin colour.
 
 | live engine, same motion | neutral | happy | sad | angry | surprise | disgust |
@@ -413,6 +415,90 @@ Recordings: `output_log/streaming_recorded_videos_v2/` (`before_after/` = old | 
 The face-recognition model (InsightFace `w600k_r50`) has a **non-commercial research licence**. It only measures; no trained or streamed
 file contains it. Without it (`--face_id ""`) the gate still judges the skin look.
 
+**Happy, surprise and real skin (identity lock version 2, 2026-12-28; recordings v5).** Compared: the recordings, notebooks and models `v3`
+(re-fit) and `v4` (new 05c run). Only the renderer differs between them; sad, angry and disgust are fine in both and are left alone. The first
+two rows did not go far enough, and the gate did not see it: version 3 (next section) replaces them.
+
+| seen live | cause | fix |
+|---|---|---|
+| happy slightly changes the whole face | clips without a speaker name are retargeted with one common neutral pose, so the other man's face shape (brows 5 px higher, nose 10 px wider, eyes 5-8 px higher) is part of the happy **motion**. Version 1 of the lock took "the right person" from the untouched renderer driven by that motion, which draws exactly this shape | a constant part was taken out of the motion before the training targets were drawn. It put brows, eyes and nose back, but not the outline of the head |
+| surprise: pinched mouth when muted | `lip_rest` closed only the lips while the jaw stayed dropped | for surprise it led jaw, mouth width, corners and lips together to a closed mouth; version 3 has a resting face for every emotion |
+| surprise: staring eyes | copied from the clips | the avatar's own eyes and blinks, drawn by the untouched renderer |
+| happy / surprise changes look rushed | they move the face about twice as far as the others in the same 0.72 s | 0.88-1.2 s for these two (`FADE_LONG`); every other change keeps its 0.72 s |
+| skin looks soft, not HD | pores are noise to a loss, a network that redraws them draws a blur: half of the photo's fine texture was left | the renderer **moves** the photo's own texture with a small flow field it predicts from the motion (`skin_from`, `student/renderer.py`); one network, no overlay |
+
+`identity_check.py` could not see the first one (it compared with the same untouched renderer), so it now also measures where brows, eyes and
+nose are. (Not the outline of the head: that came with version 3.)
+
+| live engine, same motion and audio, v4 -> new | neutral | happy | sad | angry | surprise | disgust |
+|---|---|---|---|---|---|---|
+| brows / eyes / nose away from the avatar's own, px (limit 2.0) | - | 8.2 -> **0.9** | - | - | 3.8 -> **0.6** | - |
+| face vs `ref.jpeg` (ArcFace) | 0.95 -> 0.94 | 0.73 -> **0.80** | 0.77 -> 0.77 | 0.73 -> 0.73 | 0.74 -> **0.78** | 0.68 -> 0.69 |
+| skin colour / light shift, 0-255 (limit 3.5) | 0.8 -> 0.8 | 5.7 -> **0.7** | 1.9 -> 1.9 | 2.2 -> 2.1 | 2.0 -> **0.4** | 2.4 -> 2.3 |
+| fine skin texture (photo = 1) | 0.56 -> **0.97** | 0.59 -> **0.96** | 0.55 -> **0.95** | 0.57 -> **0.97** | 0.56 -> **0.95** | 0.57 -> **0.94** |
+| change of the picture without its fine texture, 0-255 | 0.4 | 11.4 | 0.5 | 0.6 | 5.1 | 0.6 |
+
+Changes into and out of happy move the brows 0.0-0.4 px (v4: 3.4-4.7 px). Lip opening over time agrees with v4 (correlation 0.997 or more), so the
+lip sync is the same. Flicker of the shading is that of v4 (within 0.1 of 255); the pores add up to 0.7 of 255 per frame because they move with
+the skin, less than in the training targets. One frame costs about 11 % more on a CPU; the speed on the GPU was not measured here. A raised
+brow and a half closed eyelid (one or two frames of a blink) stay a little softer than the rest of the face, as they were in v4.
+
+Recordings: `output_log/streaming_recorded_videos_v5/` (six emotions, an 87 s conversation with 11 emotion changes, the audio and the emotion
+timing of the two v4 recordings played again; `before_after/` = v4 renderer | new, both with the new motion). They were drawn offline by the
+live engine's code on a CPU, not recorded from a running GPU service.
+
+**Same head, own mouth, 1024 px (identity lock version 3, 2026-12-28; recordings v6).** Seen in the v5 recordings, and what was behind it:
+
+| seen in v5 | cause | fix |
+|---|---|---|
+| happy: the whole head grows and moves to the left | the people of the happy and surprise clips have no neutral clip, so the retargeting calls their longer head "happy": the **motion** moves the eyes 9 px and the nose 5 px up and lowers the chin. Version 2 of the lock put brows, eyes and nose back in part, the outline stayed 5.8 px further left and 0.6 % bigger, and no gate measured it | the untouched renderer draws the emotion from its own motion, and exactly this stretch (measured on eye corners and nose, `own_head.json`) is taken out of the training pictures. Smile, cheeks, folds, brows and lids stay. On and outside of the head's outline every frame **is** the photo (`head_outline.py`, `still` in `student/renderer.py`), so no motion can move or resize the head |
+| surprise: pinched, stretched, more attentive than surprised | the same stretch, and a correction of the motion that also changed the expression. In the clips the upper lids stop at the rim of the iris; v5's eyes only looked large because they were stretched with the head | drawn from its own motion, as above: raised brows, a jaw that drops. The lids open about 3 px further than in the clips, until a trace of white shows above the iris (`wide` in `eye_blink.json`); no other emotion reaches the range where this starts |
+| lips and teeth soft, no clear edges | the network drew them again in every frame from 8 to 24 channels. The same motion shows different teeth in the training pictures, so it learned their average | `student/mouth.py`: the photo's own lips and two rows of teeth are **moved** by the motion. The network draws the skin around them and was trained to fit them |
+| muted: a slit, or pressed lips | nothing in the renderer knew that two lips touch; the resting faces of happy and surprise were solved, not seen | the opening between the lips can not be negative and both lips meet in the photo's own lip line. Resting faces that close completely (`lip_rest.json`), for happy and surprise the mean of real closed frames |
+| everything a little soft on the page | the page enlarges 512 px frames to about 950 px | frames of 1024 px (`--frame_size`) |
+
+The mouth is a part of the renderer, not an effect on a finished picture: one file, one call, driven by the same 32 motion values. The lip timing is
+that of the motion model as before. `own_mouth.pt` and `own_head.json` belong to `weights/ref.jpeg` and to these emotion clips; `tools/dev/mouth/README.md`
+tells how to make them for another photo.
+
+**1024 px frames** need about 12 Mbit/s instead of 5. `AVATAR_FRAME_SIZE=0` (default) sends the largest size the renderer can draw and goes on with 512 px
+when the connection is too slow for it (frames wait in the service, or the sound runs dry in the browser) or the machine is (more than 64 of the 80 ms
+per step); `/health` shows `frame_size`. `512` or `1024` fixes the size.
+`AVATAR_JPEG_QUALITY=0` (default) is 90 for 512 px and 85 for 1024 px. The photo has 512 px: the finer lines of the 1024 px picture are the work of an enlarger
+(Real-ESRGAN, used once, offline). A larger photo would bring real detail.
+
+Measured on the finished recordings, v5 and new with the same speech. Positions are px of a 512 px frame; the mouth was compared at 1024 px.
+
+| v5 -> new | neutral | happy | sad | angry | surprise | disgust |
+|---|---|---|---|---|---|---|
+| edge of the head against the photo, worst frame: shift, px | 0.8 -> **0.1** | 6.2 -> **0.1** | 2.1 -> **0.1** | 1.2 -> **0.1** | 3.9 -> **0.1** | 1.7 -> **0.0** |
+| ... size, % | 0.2 -> **0.0** | 1.1 -> **0.0** | 0.6 -> **0.0** | 0.6 -> **0.0** | 1.8 -> **0.0** | 0.2 -> **0.0** |
+| nose against the photo, sideways / up and down, px (the gate allows 2.0 / 3.0) | 0.1 / 0.4 -> 0.1 / 0.4 | 6.0 / 2.2 -> **1.1 / 1.6** | 0.5 / 0.7 -> 0.5 / 0.6 | 0.2 / 0.5 -> 0.2 / 0.5 | 3.7 / 5.3 -> **1.0 / 1.1** | 0.3 / 8.8 -> 0.3 / 8.8 (wrinkled nose) |
+| face against `ref.jpeg` (ArcFace) | 0.95 -> 0.95 | 0.79 -> **0.84** | 0.77 -> 0.78 | 0.73 -> 0.74 | 0.78 -> 0.78 | 0.68 -> 0.68 |
+| skin colour / light, 0-255 (the gate allows 3.5) | 0.8 -> 0.8 | 4.6 -> **0.4** | 2.0 -> 2.0 | 2.3 -> 2.3 | 6.4 -> **0.6** | 2.4 -> 2.4 |
+| opening of the eyes, px | 15.2 -> 15.8 | 16.6 -> 14.7 | 15.6 -> 15.5 | 15.3 -> 15.0 | 22.2 -> **23.6** | 14.3 -> 14.3 |
+| closed lips: fine lines (photo = 1) | 0.26 -> **0.92** | 0.19 -> **1.07** | 0.27 -> **0.92** | 0.27 -> **0.92** | 0.25 -> **0.92** | 0.18 -> **0.93** |
+| teeth: fine contrast, 0-255 | 5.0 -> **12.8** | 6.3 -> **13.1** | 6.5 -> **15.7** | 5.6 -> **15.4** | 5.3 -> **15.1** | 5.4 -> **16.6** |
+| edge between upper lip and teeth, px wide | 6.2 -> **2.5** | 5.9 -> 5.0 | 4.6 -> **1.8** | 6.1 -> **1.9** | 4.6 -> **3.0** | 6.3 -> **3.9** |
+
+* **Emotion changes:** the edge of the head stays within 0.06 px (v5: up to 6.0). The chin moves at most 3.4 px per frame (99 % of the frames; v5: 5.1).
+* **Muted:** the lips touch along the whole line in all six emotions, until 0.1 to 0.2 s before the next word is heard: then they part, as in v5.
+* **Lip timing** agrees with v5 in every recording: opening over time correlated 0.98 to 0.99, delay 0 ms.
+* **Flicker:** with closed lips as in v5. While he speaks the lips change 3 to 21 % more from frame to frame, because there is detail that moves.
+* **Gate:** `identity_check.py` measures the head's edge, the nose and the resting lips now. v5 fails it (22 limits), this renderer passes.
+* **Speed:** on a CPU a frame takes 1.3 times as long as in v5, 2.1 times at 1024 px. On the GPU pods the renderers up to v4 needed 3.3 to 6.4
+  of the 80 ms a step has (notebook 04's logs). The new one starts 623 GPU operations per step instead of 101, most of them tiny, and writes
+  twice as many pixels at 1024 px: about 12 to 22 ms, plus 6 ms for the JPEGs. That is an estimate, not a measurement; `/health` shows the real
+  time (`gpu_step_ms_p50`, `jpeg_ms_p50`).
+
+`emotion_models/renderer_emotion_final.pt` was re-fitted from the v5 renderer; notebook 04 uses the newer of this file and the one in `EMOTION_MODELS_REPO`.
+Emotion pack, predictor, 05a, 05b, 07 and 08 are unchanged. A new 05c run trains the same targets with the same mouth on the whole dataset and is not needed for
+these fixes.
+
+Recordings: `output_log/streaming_recorded_videos_v6/` (six emotions, `all_six_emotions_conversation` with every emotion and two ways into surprise and
+back, the 87 s conversation with 11 emotion changes, the two v4 sessions played again, `before_after/` = v5 | new, with the same speech). They were drawn offline by the live engine's code on a CPU, not recorded from a running GPU
+service; the speed on a GPU was not measured here.
+
 **Lips in silence (live service, 2026-12-26).** With an emotion pack the lips started to move by themselves in long pauses: the
 student remembers 10.24 s, the emotion clips are all speech, and a memory full of silence was never trained. The service now
 freezes the student's state after `--idle_hold_s` (`AVATAR_IDLE_HOLD_S`, default 1 s, 0 = off) of silence; blinks go on. No
@@ -421,6 +507,8 @@ retraining. Test: `tools/dev/test_idle_hold_cpu.py`.
 The emotion packs also rest with the lips a little apart, and the hold kept that. `qwen_avatar/lip_rest.py` reads the lip gap
 from the 32 motion values (`lip_rest.json`, fitted on real rendered frames of this avatar) and closes the lips when a sentence
 ends: closed about 0.3-0.5 s after the last word, free again before the next word is heard; frames of speech are bit-identical.
+Since 2026-12-28 it does not only shut the lips but leads every emotion to its own resting face, a relaxed closed mouth with the brows, eyes and
+cheeks of the emotion.
 `--close_lips` (`AVATAR_CLOSE_LIPS`, default 1, 0 = off). Another avatar needs a re-fit: `python -m qwen_avatar.lip_rest --help`.
 
 **Gates** (`qwen_avatar.renderer_gate`; thresholds in `DEFAULT_THRESHOLDS`): per emotion and region (brows, eyes,
@@ -443,6 +531,7 @@ step, bank hash — a changed bank refuses to resume); the LoRA from its own che
 the live runtime path), `test_renderer_main_cpu.py` (whole `main()` incl. gating, exit codes, resume),
 `test_live_look_cpu.py` (blinks, live motions in the bank, their gates), `node tools/dev/test_player_page.js` (no frame is lost in the browser),
 `test_identity_lock_cpu.py` (one person in all emotions: targets, re-fit, gate, notebook 04's choice),
+`test_mouth_cpu.py` (the renderer's own mouth, head outline and 1024 px frames), `test_make_mouth_cpu.py` (does the mouth builder find the lips' edges),
 `test_renderer_detail_cpu.py` (detail branch, loss map, 512-px detail check), `test_b2_start_cell_cpu.py` (05c start cell),
 `check_notebooks.py` (the three notebooks: syntax, names, flags, cross-notebook paths and requirements),
 `test_stage_analysis_cpu.py` (stage-test metrics, issue detection, report), `test_stage_videos_cpu.py` (stage-test generation for
@@ -566,6 +655,7 @@ Tests (CPU, no models): `python -m unittest qwen_avatar.test_emotion_text qwen_a
 
 * Qwen → service: `b"QSPK" | u32 epoch | u32 seq | u32 rate | PCM16` per TTS clause;
   JSON `{"type":"cancel","epoch":E}` on barge-in; `{"type":"viewer","on":bool}`;
+  `{"type":"slow_link"}` when the sound runs dry in the browser: 512 px frames until the next browser session;
   `{"type":"text","epoch":E,"seq":S,"text":…,"user":…,"prev":…,"code":bool}` before a clause's audio
   (automatic emotion; ignored by a service without a predictor).
 * service → Qwen: `{"type":"emotion_auto","emotion":…,"reason":…,"p":…,"epoch":E,"seq":S,"late":bool}`

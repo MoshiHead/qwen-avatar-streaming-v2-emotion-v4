@@ -1,5 +1,5 @@
 """CPU check of the live engine in silence (no weights needed): long silence cannot make the lips move (idle hold), the lips close
-after a sentence (lip_rest), speech is untouched.
+after a sentence and every emotion comes to its own resting face (lip_rest), speech is untouched.
 
     python tools/dev/test_idle_hold_cpu.py
 """
@@ -130,6 +130,26 @@ e = lips_engine()
 run(e, sp1 + quiet(40))
 e._quiet, e._idle = 0, None                                      # what _apply_emotion does in silence
 check("an emotion change in silence keeps the lips shut", gap(run(e, quiet(40))).max() < LR.TARGET + 1e-3)
+# ---- a resting face for every emotion (2026-12-28)
+S, one = LR.LipRest.load(), torch.eye(7)
+pose = S.mean + torch.tensor(np.random.default_rng(4).normal(size=(2, 32)) * 0.3, dtype=torch.float32) * S.std
+S.c = 1.0
+check("in silence every emotion comes to its own resting face", all(torch.allclose(S.apply(pose, 99, one[[e, e]]), S.rest[[e, e]], atol=1e-5) for e in range(6)))
+between = S.apply(pose, 99, 0.3 * one[[1, 1]] + 0.7 * one[[4, 4]])
+check("... a change of emotion in silence is on the straight line between two of them", torch.allclose(between, (0.3 * S.rest[1] + 0.7 * S.rest[4]).expand(2, -1), atol=1e-5))
+none, zero = LR.LipRest.load(), LR.LipRest.load()
+none.c = zero.c = 1.0
+check("... the original adapter has none and only closes its lips", torch.equal(none.apply(pose, 99), zero.apply(pose, 99, one[[6, 6]])) and float(none.gap(none.apply(pose, 99)).max()) < LR.TARGET + 1e-3)
+S.c = 0.0
+check("while the avatar speaks nothing is changed, bit for bit", all(torch.equal(S.apply(pose, 0, one[[e, e]]), pose) for e in range(7)))
+still = pose[:1].repeat(2, 1)
+down = torch.cat([still[:1], *(S.apply(still, 99, one[[4, 4]]) for _ in range(LR.CLOSE_FRAMES // 2))])
+up = torch.cat([down[-1:], *(S.apply(still, 0, one[[4, 4]]) for _ in range(LR.OPEN_FRAMES // 2))])
+far, step = float((S.rest[4] - still[0]).abs().max()), lambda m: float((m[1:] - m[:-1]).abs().max())              # noqa: E731
+check("speaking -> rest takes 0.32 s and has no jump", torch.allclose(down[-1], S.rest[4], atol=1e-5) and step(down) < 0.2 * far, f"largest step {step(down) / far:.2f} of the way")
+check("rest -> speaking takes 0.16 s, the look-ahead: the first word is the model's own", torch.equal(up[-1], still[0]) and step(up) < 0.4 * far, f"largest step {step(up) / far:.2f} of the way")
+dev = float(((S.rest - S.mean) / S.std).abs().max())
+check("no resting face is a mistake: all lie among the avatar's own motions", dev < 6.0, f"at most {dev:.1f} standard deviations")
 e.reset()
 check("reset opens them again (a new talk starts free)", e.lips.c == 0.0 and e._silent == 0)
 check("another avatar's motion is refused, this one accepted", L.fits(L.mean) and not L.fits(L.mean + 3 * L.std))
@@ -143,4 +163,5 @@ eng = (ROOT / "src/niloys/qwen_avatar/engine.py").read_text(encoding="utf-8")
 check("the live service closes the lips by default, offline tools do not", "close_lips: bool = False" in eng and LR.FILE.is_file()
       and bool(re.search(r'"--close_lips", type=int, default=1', svc)) and 'close_lips=bool(getattr(args, "close_lips", 1))' in svc
       and "AVATAR_CLOSE_LIPS:-1" in sh)
+check("the picture quality follows the size of the frame, adjustable", '"--jpeg_quality", type=int, default=0' in svc and "AVATAR_JPEG_QUALITY:-0" in sh)
 print(f"\nALL {n_ok} SILENCE CPU CHECKS PASSED")

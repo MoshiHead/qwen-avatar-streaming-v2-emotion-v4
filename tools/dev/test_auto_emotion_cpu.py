@@ -75,17 +75,25 @@ size = np.abs(const["happy"]).max()
 check("one emotion shown: the same motion as before (all 6 + the original adapter)", err < 1e-4 * size, f"{err:.1e} of {size:.1f}")
 sw = run(engine("neutral"), talk, {20: [{"emotion": "happy"}]})
 check("before the switch nothing changes", np.array_equal(sw[:40], const["neutral"][:40]))
-FD = E.AudioMotionEngine.FADE_FRAMES
+length = lambda a, b: engine("neutral").fade_frames(a, b)                # noqa: E731
+FD = length("neutral", "happy")
+calm = [n for n in LABELS if n not in ("happy", "surprise")]
+check("changes among neutral, sad, angry and disgust keep their 0.72 s; only happy and surprise, which move the face twice as far, get longer",
+      {length(x, y) for x in calm for y in calm if x != y} == {18} and all(18 < length(x, y) <= 30 for x in LABELS for y in LABELS
+                                                                          if x != y and {x, y} & {"happy", "surprise"}), f"neutral -> happy {FD}")
 check(f"{FD * 0.04:.2f} s after it the new emotion is complete (as if it had always been on)", np.abs(sw[40 + FD:] - const["happy"][40 + FD:]).max() < 1e-4 * size)
 old = run(engine("neutral", warm=False), talk, {20: [{"emotion": "happy"}]})
 check("(the old one-row switch still differed then)", np.abs(old[52:56] - const["happy"][52:56]).max() > 1e-2 * size)
-k = (np.arange(FD) + 1) / FD
+k = (np.arange(FD) + 1) / FD                                              # the frames after FD are complete
 k = (k * k * (3 - 2 * k))[:, None]
 check("during the fade both faces follow the speech (no frozen pose)", np.abs(sw[40:40 + FD] - (const["neutral"][40:40 + FD] * (1 - k) + const["happy"][40:40 + FD] * k)).max() < 1e-4 * size)
 two = run(engine("neutral"), talk, {20: [{"emotion": "happy"}], 22: [{"emotion": "sad"}], 23: [{"emotion": "sad"}, {"cfg": 1.5}]})
 mid = const["neutral"][43] * (1 - k[3]) + const["happy"][43] * k[3]
-check("a new emotion during a fade starts from the mix shown now", np.abs(two[44] - ((const["neutral"][44] * (1 - k[3]) + const["happy"][44] * k[3]) * (1 - k[0]) + const["sad"][44] * k[0])).max() < 1e-4 * size)
-check("asking for the same emotion again does not disturb the fade", np.abs(two[44 + FD:] - const["sad"][44 + FD:]).max() < 1e-4 * size)
+FS = length("happy", "sad")
+k0 = 1 / FS
+k0 = k0 * k0 * (3 - 2 * k0)
+check("a new emotion during a fade starts from the mix shown now", np.abs(two[44] - ((const["neutral"][44] * (1 - k[3]) + const["happy"][44] * k[3]) * (1 - k0) + const["sad"][44] * k0)).max() < 1e-4 * size)
+check("asking for the same emotion again does not disturb the fade", np.abs(two[44 + FS:] - const["sad"][44 + FS:]).max() < 1e-4 * size)
 cut = run(engine("neutral"), talk, {20: [{"emotion": "happy", "blend": False}]})
 check("blend=False is still a hard cut", np.abs(cut[40:] - const["happy"][40:]).max() < 1e-4 * size)
 

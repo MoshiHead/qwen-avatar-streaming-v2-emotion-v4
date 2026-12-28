@@ -127,6 +127,24 @@ def detail_on_clip(D, teacher, mot, regions512, device, n=6) -> dict:
     return out
 
 
+def own_teacher_frames(a, er, teacher, D_fin, dev):
+    """The teacher whose frames an identity-locked renderer learned (er: its "emotion_renderer" pack); any other renderer keeps `teacher`."""
+    il = er.get("identity_lock")
+    if not il:
+        return teacher
+    if not a.identity_base:
+        raise SystemExit(f"{a.final} is identity-locked: pass --identity_base weights/renderer.ckpt, or it would be judged against the "
+                         "faces it was corrected away from")
+    from qwen_avatar import train_emotion_renderer as TR
+    if il.get("version", 1) != TR.LOCK_VERSION:
+        raise SystemExit(f"{a.final} was made with version {il.get('version', 1)} of the identity lock, this is version {TR.LOCK_VERSION}: its teacher "
+                         "frames can not be drawn any more. Make the renderer again (05c, or qwen_avatar.refit_identity)")
+    teacher = TR.identity_teacher(teacher, a.identity_base, a.ref, er["ref_landmarks"], il["shares"], dev, a.imtalker_dir, il["head"], a.blink)
+    if getattr(D_fin, "mouth", None) is not None:              # the mouth is no work of the network: compare like with like
+        teacher.mouth = lambda x, m: D_fin.put_mouth(x, m.to(x.device).float())
+    return teacher
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base", required=True)
@@ -178,13 +196,7 @@ def main():
                       tone_fix=bool(er.get("teacher_tone_fix", False)))      # the same teacher the students were gated on
     if teacher.eye is not None and er.get("blink"):
         teacher.eye.target, teacher.eye.floor = float(er["blink"]["target"]), float(er["blink"]["floor"])
-    il = er.get("identity_lock")
-    if il:
-        if not (a.identity_base and il.get("share")):
-            raise SystemExit(f"{a.final} is identity-locked: pass --identity_base weights/renderer.ckpt, or it would be judged against the "
-                             "faces it was corrected away from")
-        from qwen_avatar.train_emotion_renderer import identity_teacher
-        teacher = identity_teacher(teacher, a.identity_base, a.ref, er["ref_landmarks"], il["share"], dev, a.imtalker_dir)
+    teacher = own_teacher_frames(a, er, teacher, D_fin, dev)
     blink = int(getattr(D_fin.cfg, "blink_len", 0) or 0)
     print(f"[videos] cfg {cfg:g} offset {off:g} gain {gain:g} | teacher {Path(a.teacher).name} | original "
           f"{Path(a.orig).name} | final {Path(a.final).name} (step {fin_pack.get('step')})", flush=True)

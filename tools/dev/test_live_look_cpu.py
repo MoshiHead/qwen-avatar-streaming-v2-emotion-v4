@@ -19,7 +19,7 @@ with contextlib.redirect_stdout(io.StringIO()):
     import test_auto_emotion_cpu as AE                                  # the synthetic engine with all emotions warm
 from qwen_avatar import renderer_gate as RG, renderer_regions as RR, runtime_bank as RB, train_emotion_renderer as TR   # noqa: E402
 from qwen_avatar.engine import AudioMotionEngine                        # noqa: E402
-from qwen_avatar.eye_blink import BlinkOrder, EyeBlink, loop_blinks     # noqa: E402
+from qwen_avatar.eye_blink import WIDE, BlinkOrder, EyeBlink, loop_blinks                      # noqa: E402
 from qwen_avatar.lip_rest import LipRest                                # noqa: E402
 from qwen_avatar.timeline import STEP                                   # noqa: E402
 
@@ -44,8 +44,13 @@ shut = eye.eyes(wide, torch.ones(200))
 check("a full blink shuts eyes of any width", float((eye.openness(shut) - eye.target).abs().max()) < 1e-3)
 check("... and leaves the lip gap read-out alone", float((lips.gap(shut) - lips.gap(wide)).abs().max()) < 1e-3)
 op = eye.openness(eye.eyes(wide, torch.zeros(200)))
-check("open eyes above the squint limit are not touched at all",
-      torch.equal(eye.eyes(wide, torch.zeros(200))[eye.openness(wide) > eye.floor], wide[eye.openness(wide) > eye.floor]))
+was = eye.openness(wide)
+k = (was > eye.floor) & (was < WIDE[0])
+check("open eyes between the squint limit and surprise are not touched at all", int(k.sum()) > 50 and torch.equal(eye.eyes(wide, torch.zeros(200))[k], wide[k]))
+check("the wide eyes of surprise open further, all by the same amount", eye.wide > 0 and float((op - was - eye.wide)[was > WIDE[1]].abs().max()) < 1e-3)
+now = eye.openness(lips.rest)
+check("... and surprise alone reaches them: its resting face does, no other", [bool(v > WIDE[1]) for v in now] == [False] * 4 + [True, False]
+      and float(now[[0, 1, 2, 3, 5]].max()) < WIDE[0], str([round(float(v), 1) for v in now]))
 check("a squint is limited, the order stays (disgust still squints more than sad)", bool((op[1:] >= op[:-1] - 1e-4).all()) and float(op[30]) > float(eye.openness(wide)[30]) + 0.3)
 z = torch.linspace(-1, 0.3, 20)
 check("really closing eyes are never forced open", float(eye.lift(z).abs().max()) == 0.0)
@@ -103,8 +108,10 @@ for i in range(4):
     clips.append({"name": f"c{i}", "val": i == 3})
 seqs = RB.runtime_sequences("", "", "", "", tmp, clips, "cpu", 16, engine=eng, log=lambda *a: None)
 rest = [s for s in seqs if s[0] == "rest" and len(s[1]) >= 40]
-check("rest windows come from the engine with the lips closed", len(rest) >= 16 and all(float(lips.gap(s[1][16:-5]).max()) <= lips.target + 0.02 for s in rest),
-      f"{len(seqs)} windows")
+B = (lips.rest[1:] - lips.rest[0]).T.double()
+off = lambda m: float((B @ torch.linalg.lstsq(B, (m - lips.rest[0]).T.double()).solution - (m - lips.rest[0]).T.double()).abs().max())      # noqa: E731
+check("rest windows come from the engine at rest: a resting face with closed lips, or the way between two of them",
+      len(rest) >= 16 and max(off(s[1][16:-5]) for s in rest) < 1e-3 < 0.1 < min(off(s[1][:3]) for s in rest), f"{len(seqs)} windows, {max(off(s[1][16:-5]) for s in rest):.1e}")
 check("every session has its emotion change; some sessions are held out", sum(s[0] == "switch" for s in seqs) == 16 and {s[3] for s in seqs} == {True, False})
 AE_loud = AE.engine("neutral", cfg_scale=1.0)
 AE_loud.L, AE_loud.lips = 2, None
@@ -167,4 +174,51 @@ h = {k: TR.bank_hash(args(blink_mode=k, runtime_sessions=n), "final") for k, n i
 check("the V8 renderer is recognised as made by an older recipe", h["delta"] != h["motion"])
 check("the hash of stage B1 (05a) does not depend on the new options",
       TR.bank_hash(args(blink_mode="delta", runtime_sessions=0), "early") == TR.bank_hash(args(blink_mode="delta"), "early"))
+# ---- 8. large frames, and small ones while the connection is too slow for them (2026-12-28)
+import asyncio, threading                                              # noqa: E401, E402
+from collections import deque                                         # noqa: E402
+from qwen_avatar.service import AvatarService, JpegEncoder             # noqa: E402
+
+
+class SizeEngine:
+    frame_sizes, frame_size = (512, 1024), 1024
+
+    def set_frame_size(self, n):
+        self.frame_size = n
+
+
+def service(asked=0):
+    s = AvatarService.__new__(AvatarService)
+    s.args, s.eng, s.stats, s._small = SimpleNamespace(frame_size=asked, max_out_steps=50), SizeEngine(), {"dropped_packets": 0}, threading.Event()
+    s._too_slow, s._large_ms = False, deque(maxlen=50)
+    s.fifo, s.auto, s._need_reset, s.agent, s.viewer, s.active = SimpleNamespace(reset=lambda: None, clear=lambda: None), None, threading.Event(), None, False, threading.Event()
+    s.out_q = asyncio.Queue()
+    return s
+
+
+def sizes(s, *does):
+    """the frame size after each of these calls, as the drawing thread sees it"""
+    out = []
+    for f in does:
+        with contextlib.redirect_stdout(io.StringIO()):
+            f(s)
+        s._apply_frame_size()
+        out.append(s.eng.frame_size)
+    return out
+
+
+wait = lambda n: lambda s: [s._enqueue([b"x"]) for _ in range(n)]                        # noqa: E731
+check("a healthy connection gets 1024 px, one with half a second of waiting frames 512 px", sizes(service(), wait(1), wait(5), wait(1), wait(1)) == [1024, 1024, 512, 512])
+check("... so does a browser whose sound runs dry; the next session starts large again",
+      sizes(service(), lambda s: s.slow_link("test"), lambda s: s.set_viewer(False), lambda s: s.set_viewer(True)) == [512, 512, 1024])
+check("... an explicit --frame_size is never changed", sizes(service(1024), lambda s: s.slow_link("test"), wait(9)) == [1024, 1024])
+took = lambda ms, n=50: lambda s: [s._note_step(v) for v in ([ms] * n)]                     # noqa: E731
+check("a machine that needs 75 of 80 ms for them goes on with 512 px, also in the next session",
+      sizes(service(), took(75, 49), took(75, 1), lambda s: s.set_viewer(False), lambda s: s.set_viewer(True)) == [1024, 512, 512, 512])
+check("... one that needs 30 ms, with a few slow steps, stays at 1024 px; an explicit size is kept",
+      sizes(service(), took(30), took(200, 20), took(30)) == [1024] * 3 and sizes(service(1024), took(75, 80)) == [1024])
+pic = np.random.default_rng(0).integers(0, 255, (1024, 1024, 3)).astype(np.uint8)
+enc = JpegEncoder(0)
+check("JPEG quality by size: 90 for 512 px, 85 for 1024 px, or what was asked for", enc(pic) == JpegEncoder(85)(pic) and enc(pic[:512, :512]) == JpegEncoder(90)(pic[:512, :512])
+      and enc(pic) != JpegEncoder(90)(pic))
 print(f"\nALL {n_ok} LIVE-LOOK CHECKS PASSED")

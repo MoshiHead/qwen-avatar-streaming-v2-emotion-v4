@@ -1463,6 +1463,10 @@ class Connection:
             # Browser-side breadcrumbs (mic on/off, tab hidden, audio errors). Logged only.
             self.log.event('CLIENT', str(data.get('event') or '')[:200],
                            detail=str(data.get('detail') or '')[:400] or None)
+        elif kind == 'slow':
+            self.log.event('CLIENT', 'connection too slow for the large avatar frames')
+            if self.demo.avatar:
+                await self.demo.avatar.slow_link()
         elif kind in ('playing', 'played') and r and data.get('epoch') == r.epoch:
             seq = data.get('seq')
             if type(seq) is int and seq in r.chunks:

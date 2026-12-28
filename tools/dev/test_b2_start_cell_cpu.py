@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "tools" / "dev"), str(ROOT / "src" / "niloys")]
 from nbparts.nb05c_b2 import B2_START      # noqa: E402
 from nbparts.nb05c_cfg import CFG_C        # noqa: E402
+from qwen_avatar.identity_lock import VERSION      # noqa: E402
 
 n_ok = 0
 
@@ -68,39 +69,45 @@ try:
     pack(w / "renderer_final" / "renderer_emotion_final.pt", stage="final", blink_mode="delta")
     jobs, b2, said = run_cell(w, stale=True)
     check("a finished renderer of the OLD recipe: kept, moved aside, and B2 starts from its copy",
-          len(jobs) == 1 and "renderer_previous_start.pt" in jobs[0] and (w / "renderer_early" / "renderer_previous_start.pt").exists()
+          len(jobs) == 1 and "renderer_previous_start_lock3.pt" in jobs[0] and (w / "renderer_early" / "renderer_previous_start_lock3.pt").exists()
           and not (b2 / "renderer_emotion_final.pt").exists() and any(w.glob("renderer_final_stale_*/renderer_emotion_final.pt")), str(said))
-    pack(w / "renderer_final" / "renderer_emotion_final.pt", stage="final", blink_mode="motion", identity_lock={"tool": "stage B2"})
-    before = (w / "renderer_early" / "renderer_previous_start.pt").read_bytes()
+    pack(w / "renderer_final" / "renderer_emotion_final.pt", stage="final", blink_mode="motion", identity_lock={"tool": "stage B2", "version": VERSION})
+    before = (w / "renderer_early" / "renderer_previous_start_lock3.pt").read_bytes()
     jobs, _, _ = run_cell(w)
     check("a finished renderer of the NEW recipe is reused: no job, the start file is unchanged",
-          not jobs and (w / "renderer_early" / "renderer_previous_start.pt").read_bytes() == before)
+          not jobs and (w / "renderer_early" / "renderer_previous_start_lock3.pt").read_bytes() == before)
     v = tmp / "v"
     (v / "renderer_early").mkdir(parents=True)
-    pack(v / "renderer_final" / "renderer_emotion_final.pt", stage="final", blink_mode="motion", identity_lock={"tool": "stage B2"})
+    pack(v / "renderer_final" / "renderer_emotion_final.pt", stage="final", blink_mode="motion", identity_lock={"tool": "stage B2", "version": VERSION})
     jobs, _, _ = run_cell(v, stale=True)
     check("a renderer of the new recipe is never mistaken for the old one", "renderer_early.pt" in jobs[0])
+    v1 = tmp / "v1"
+    (v1 / "renderer_early").mkdir(parents=True)
+    pack(v1 / "renderer_final" / "renderer_emotion_final.pt", stage="final", blink_mode="motion", identity_lock={"tool": "stage B2"})
+    jobs, _, _ = run_cell(v1, stale=True)
+    check("a renderer of the first version of the lock is the start, and the skin branch is on",
+          "renderer_previous_start_lock3.pt" in jobs[0] and "--skin_from 64" in jobs[0])
     x = tmp / "x"
     (x / "renderer_early").mkdir(parents=True)
     pack(x / "export" / "renderer_emotion_final.pt", stage="final", blink_mode="delta")
     jobs, _, _ = run_cell(x)
-    check("only export/ holds the V8 renderer: it is found there", "renderer_previous_start.pt" in jobs[0] and "--detail_lr 0.0002" in jobs[0])
+    check("only export/ holds the V8 renderer: it is found there", "renderer_previous_start_lock3.pt" in jobs[0] and "--detail_lr 0.0002" in jobs[0])
     z = tmp / "z"
     (z / "renderer_early").mkdir(parents=True)
     pack(z / "renderer_final" / "renderer_emotion_final.pt", stage="final", blink_mode="motion")
     jobs, _, _ = run_cell(z, stale=True)
     check("the 2026-12-26 renderer (real blinks, but six faces) is the start, and the identity lock is always on",
-          "renderer_previous_start.pt" in jobs[0] and '--identity_base "$W/renderer.ckpt"' in jobs[0])
+          "renderer_previous_start_lock3.pt" in jobs[0] and '--identity_base "$W/renderer.ckpt"' in jobs[0])
     q = tmp / "q"
     (q / "renderer_early").mkdir(parents=True)
     pack(q / "renderer_final" / "renderer_emotion_final.pt", stage="final", blink_mode="motion", gate_pass=False, identity_lock={"tool": "refit_identity"})
     jobs, _, _ = run_cell(q, stale=True)
-    check("a renderer corrected by refit_identity is a start too", "renderer_previous_start.pt" in jobs[0])
+    check("a renderer corrected by refit_identity is a start too", "renderer_previous_start_lock3.pt" in jobs[0])
     y = tmp / "y"
     (y / "renderer_early").mkdir(parents=True)
     cfg["B2_START_RENDERER"] = str(x / "export" / "renderer_emotion_final.pt")
     jobs, _, _ = run_cell(y)
-    check("B2_START_RENDERER points anywhere", "renderer_previous_start.pt" in jobs[0] and (y / "renderer_early" / "renderer_previous_start.pt").exists())
+    check("B2_START_RENDERER points anywhere", "renderer_previous_start_lock3.pt" in jobs[0] and (y / "renderer_early" / "renderer_previous_start_lock3.pt").exists())
     cfg["B2_START_RENDERER"] = str(tmp / "missing.pt")
     try:
         run_cell(y)
